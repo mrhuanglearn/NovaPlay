@@ -61,8 +61,10 @@ void main() {
     final cleanupBlock = kernelSwift.substring(cleanupIdx, cleanupIdx + 500);
     expect(cleanupBlock, contains('durationObs?.invalidate(); durationObs = nil'));
 
-    // 3. VLC passes :start-time= option when startMs > 0 and updates durationMs even during seek
+    // 3. VLC passes :start-time= option when startMs > 0, updates durationMs even during seek,
+    //    and never uses `if let ... = VLCTime(...)` directly because MobileVLCKit imports VLCTime(number:) as non-optional.
     expect(kernelSwift, contains(':start-time='));
+    expect(RegExp(r'if\s+let\s+\w+\s*=\s*VLCTime\(').hasMatch(kernelSwift), isFalse);
 
     // 4. Manual seek clears both AVPlayer and VLC pending initial start targets
     final seekIdx = kernelSwift.indexOf('func seekTo(_ ms: Int64)');

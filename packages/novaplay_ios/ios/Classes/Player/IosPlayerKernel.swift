@@ -2820,6 +2820,28 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
 
 #if canImport(MobileVLCKit)
 extension IosPlayerKernel: VLCMediaPlayerDelegate {
+  private func applyVlcPendingInitialSeekIfNeeded(on player: VLCMediaPlayer) {
+    guard !vlcAppliedInitialSeek && vlcPendingStartMs > 0 else { return }
+    let curTime: VLCTime? = player.time
+    let curVal = Int64(curTime?.intValue ?? -1)
+    if curVal >= vlcPendingStartMs - 1_500 {
+      vlcAppliedInitialSeek = true
+      vlcPendingStartMs = 0
+    } else if player.isSeekable {
+      vlcAppliedInitialSeek = true
+      let pending = vlcPendingStartMs
+      vlcPendingStartMs = 0
+      if durationMs <= 0 || durationMs > pending + 15_000 {
+        let initialTime: VLCTime? = VLCTime(number: NSNumber(value: pending))
+        if let st = initialTime {
+          player.time = st
+        }
+      } else {
+        positionMs = 0
+      }
+    }
+  }
+
   func mediaPlayerStateChanged(_ aNotification: Notification) {
     DispatchQueue.main.async { [weak self] in
       guard let self = self, self.isUsingVlc, let player = self.vlcPlayer else { return }
@@ -2838,24 +2860,7 @@ extension IosPlayerKernel: VLCMediaPlayerDelegate {
         if let len = mediaLen?.intValue, len > 0 {
           self.durationMs = Int64(len)
         }
-        if !self.vlcAppliedInitialSeek && self.vlcPendingStartMs > 0 {
-          let curVal = Int64(player.time.intValue)
-          if curVal >= self.vlcPendingStartMs - 1_500 {
-            self.vlcAppliedInitialSeek = true
-            self.vlcPendingStartMs = 0
-          } else if player.isSeekable {
-            self.vlcAppliedInitialSeek = true
-            let pending = self.vlcPendingStartMs
-            self.vlcPendingStartMs = 0
-            if self.durationMs <= 0 || self.durationMs > pending + 15_000 {
-              if let st = VLCTime(number: NSNumber(value: pending)) {
-                player.time = st
-              }
-            } else {
-              self.positionMs = 0
-            }
-          }
-        }
+        self.applyVlcPendingInitialSeekIfNeeded(on: player)
         player.rate = self.speed
         let sz = player.videoSize
         if sz.width > 0 && sz.height > 0 && sz != self.videoSize {
@@ -2982,22 +2987,7 @@ extension IosPlayerKernel: VLCMediaPlayerDelegate {
       if let len = mediaLen?.intValue, len > 0 {
         self.durationMs = Int64(len)
       }
-      if !self.vlcAppliedInitialSeek && self.vlcPendingStartMs > 0 {
-        let curVal = Int64(player.time.intValue)
-        if curVal >= self.vlcPendingStartMs - 1_500 {
-          self.vlcAppliedInitialSeek = true
-          self.vlcPendingStartMs = 0
-        } else if player.isSeekable {
-          self.vlcAppliedInitialSeek = true
-          let pending = self.vlcPendingStartMs
-          self.vlcPendingStartMs = 0
-          if self.durationMs <= 0 || self.durationMs > pending + 15_000 {
-            if let st = VLCTime(number: NSNumber(value: pending)) {
-              player.time = st
-            }
-          }
-        }
-      }
+      self.applyVlcPendingInitialSeekIfNeeded(on: player)
       let sz = player.videoSize
       if sz.width > 0 && sz.height > 0 && sz != self.videoSize {
         self.videoSize = sz
