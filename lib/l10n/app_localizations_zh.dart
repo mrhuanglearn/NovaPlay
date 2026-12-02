@@ -2044,4 +2044,17 @@ class AppLocalizationsZh extends AppLocalizations {
   String searchSiteTab(String site, int count) {
     return '$site ($count)';
   }
+
+  @override
+  String subscriptionAutoUpdateFallback(String name) {
+    return '「$name」自动更新失败，已加载本地缓存';
+  }
+
+  @override
+  String get subscriptionSyncing => '正在同步订阅…';
+
+  @override
+  String subscriptionSyncingProgress(int percent) {
+    return '正在同步订阅 $percent%';
+  }
 }

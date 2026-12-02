@@ -908,6 +908,10 @@ final class RingSpinnerView: UIView {
     }
   }
 
+  func ensureSpinning() {
+    startSpinning()
+  }
+
   private func startSpinning() {
     guard arcLayer.animation(forKey: "spin") == nil else { return }
     let anim = CABasicAnimation(keyPath: "transform.rotation.z")

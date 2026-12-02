@@ -183,7 +183,8 @@ void main() {
       expect(updateEventsForT0, lessThan(15), reason: '40 chunks within ~50ms must be throttled');
     });
 
-    test('3.3 Startup autoUpdate starts installed script immediately without blocking on slow remoteMd5', () async {
+    test('3.3 Cold-start autoUpdate runs in parallel with Node attach, retries once on timeout, and falls back to cache',
+        () async {
       final dir = await Directory.systemTemp.createTemp('autoupdate_bg_');
       addTearDown(() => dir.delete(recursive: true));
 
@@ -211,7 +212,10 @@ void main() {
         ).toJson(),
       ]);
 
+      final fallbackNotices = <String>[];
       final container = ProviderContainer(overrides: [
+        startupAutoUpdateAttemptTimeoutProvider.overrideWithValue(const Duration(milliseconds: 50)),
+        startupAutoUpdateFallbackHookProvider.overrideWithValue(fallbackNotices.add),
         nodeBridgeProvider.overrideWithValue(bridge),
         catpawClientProvider.overrideWith((ref) {
           final c = _PortOverrideCatpawClient(bridge, spiderServer.port);
@@ -225,10 +229,11 @@ void main() {
       ]);
       addTearDown(container.dispose);
 
-      // Must resolve immediately even though remoteGate has NOT completed!
+      // Both 50ms attempts time out -> falls back to installed script once and reports fallback!
       final rt = await container.read(catpawRuntimeProvider.future).timeout(const Duration(seconds: 2));
       expect(rt?.sites.single.key, 'demo');
-      expect(installer.remoteMd5Calls, 1);
+      expect(installer.remoteMd5Calls, 2, reason: 'initial attempt + 1 retry before falling back to local cache');
+      expect(fallbackNotices, ['Sub 1']);
       remoteGate.complete(null);
     });
 

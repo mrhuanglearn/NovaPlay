@@ -3961,6 +3961,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'{site} ({count})'**
   String searchSiteTab(String site, int count);
+
+  /// No description provided for @subscriptionAutoUpdateFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'Auto-update failed for \"{name}\"; loaded cached source'**
+  String subscriptionAutoUpdateFallback(String name);
+
+  /// No description provided for @subscriptionSyncing.
+  ///
+  /// In en, this message translates to:
+  /// **'Syncing subscription…'**
+  String get subscriptionSyncing;
+
+  /// No description provided for @subscriptionSyncingProgress.
+  ///
+  /// In en, this message translates to:
+  /// **'Syncing subscription {percent}%'**
+  String subscriptionSyncingProgress(int percent);
 }
 
 class _AppLocalizationsDelegate

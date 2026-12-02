@@ -131,14 +131,33 @@ class HomeScreen extends ConsumerWidget {
         child: runtime.when(
           skipLoadingOnRefresh: false,
           skipLoadingOnReload: false,
-          loading: () => const Center(child: CircularProgressIndicator()),
+          loading: () => Center(
+            child: ValueListenableBuilder<({int received, int total})?>(
+              valueListenable: ref.read(subscriptionInstallerProvider).downloadProgress,
+              builder: (c, p, _) => Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const CircularProgressIndicator(),
+                  if (p != null) ...[
+                    const SizedBox(height: 14),
+                    Text(
+                      p.total > 0
+                          ? l.subscriptionSyncingProgress((p.received * 100 ~/ p.total).clamp(0, 100))
+                          : l.subscriptionSyncing,
+                      style: TextStyle(fontSize: 13, color: AppColors.of(c).secondaryLabel),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
           error: (e, _) => EmptyState(
             icon: Icons.cloud_off_rounded,
             title: l.homeCatpawUnavailable,
             subtitle: '$e',
             action: OutlinedButton(
               onPressed: () {
-                unawaited(retryPendingSubscriptionAutoUpdates(ProviderScope.containerOf(context, listen: false)));
+                allowStartupAutoUpdateRetryOnManualRetry(ProviderScope.containerOf(context, listen: false));
                 ref.invalidate(catpawRuntimeProvider);
               },
               child: Text(l.retry),
@@ -363,9 +382,17 @@ class _HomeBodyState extends ConsumerState<_HomeBody> {
       };
 
   void _reload() {
-    unawaited(retryPendingSubscriptionAutoUpdates(ProviderScope.containerOf(context, listen: false)));
     setState(_restart);
     _loadMore();
+  }
+
+  void _manualRetryFromError() {
+    final container = ProviderScope.containerOf(context, listen: false);
+    if (allowStartupAutoUpdateRetryOnManualRetry(container)) {
+      ref.invalidate(catpawRuntimeProvider);
+      return;
+    }
+    _reload();
   }
 
   void _pickFilter(VodFilter f, String value) {
@@ -432,7 +459,10 @@ class _HomeBodyState extends ConsumerState<_HomeBody> {
         subscriptionUrl: subUrl,
         bottomInset: bottom,
         onRetry: () {
-          unawaited(retryPendingSubscriptionAutoUpdates(ProviderScope.containerOf(context, listen: false)));
+          final container = ProviderScope.containerOf(context, listen: false);
+          if (allowStartupAutoUpdateRetryOnManualRetry(container)) {
+            ref.invalidate(catpawRuntimeProvider);
+          }
           ref.invalidate(videoFeedProvider);
         },
       ),
@@ -455,12 +485,23 @@ class _HomeBodyState extends ConsumerState<_HomeBody> {
               : VodGrid(items: home.featured, bottomInset: bottom);
         } else if (_items.isEmpty && _error != null) {
           list = filters == null
-              ? ErrorState(error: _error!, site: site, subscriptionUrl: subUrl, bottomInset: bottom, onRetry: _reload)
+              ? ErrorState(
+                  error: _error!,
+                  site: site,
+                  subscriptionUrl: subUrl,
+                  bottomInset: bottom,
+                  onRetry: _manualRetryFromError,
+                )
               : ListView(children: [
                   filters,
                   SizedBox(
                     height: 410,
-                    child: ErrorState(error: _error!, site: site, subscriptionUrl: subUrl, onRetry: _reload),
+                    child: ErrorState(
+                      error: _error!,
+                      site: site,
+                      subscriptionUrl: subUrl,
+                      onRetry: _manualRetryFromError,
+                    ),
                   ),
                 ]);
         } else if (_items.isEmpty && !_done) {

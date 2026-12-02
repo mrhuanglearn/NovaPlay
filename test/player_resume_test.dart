@@ -169,7 +169,8 @@ void main() {
 
     expect(await resumeAt(2230, 2400, 180), 0, reason: 'saved inside 180s outro resets to 0');
     expect(await resumeAt(2100, 2400, 180), 2100, reason: 'saved before outro resumes normally');
-    expect(await resumeAt(80, 120, 60), 80, reason: 'short clip <180s ignores outro reset');
+    expect(await resumeAt(80, 90, 15), 0, reason: 'short drama >=30s with valid outro <= dur/3 resets to 0');
+    expect(await resumeAt(80, 120, 60), 80, reason: 'oversized outro (60 > 120/3) ignores outro reset');
     expect(await resumeAt(1200, 2400, 1200), 1200, reason: 'oversized outro > dur/3 is ignored');
   });
 

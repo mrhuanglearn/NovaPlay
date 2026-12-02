@@ -100,9 +100,13 @@ Future<bool> deleteSubscriptionsAndRefresh(
   if (deletedActive || (savedSelected != null && doomedKeys.contains(savedSelected))) {
     await container.read(activeSubscriptionKeyProvider.notifier).select(remaining.firstOrNull?.key);
   }
+  if (deletedActive) {
+    container.read(selectedTypeIdProvider.notifier).select(null);
+    container.invalidate(videoFeedProvider);
+  }
   container.invalidate(subscriptionsProvider);
   if (deletedActive) {
-    refreshActiveRuntimeIn(container, resetCategory: true);
+    container.read(catpawRuntimeProvider);
   }
   return true;
 }
@@ -170,6 +174,8 @@ class _SubscriptionsScreenState extends ConsumerState<SubscriptionsScreen> {
     final active = effectiveActiveKey(list, container.read(activeSubscriptionKeyProvider).valueOrNull);
     var updated = 0;
     var succeeded = 0;
+    var activeUpdated = false;
+    var activeChecked = false;
     Object? failure;
     await Future.wait(targets.map((s) async {
       try {
@@ -178,17 +184,23 @@ class _SubscriptionsScreenState extends ConsumerState<SubscriptionsScreen> {
         succeeded++;
         if (res != null) {
           updated++;
-          if (s.key == active) refreshActiveRuntimeIn(container);
+          if (s.key == active) activeUpdated = true;
         } else if (s.key == active) {
-          reloadLiveCatalog(container);
+          activeChecked = true;
         }
       } catch (e) {
         failure ??= e;
       } finally {
-        container.invalidate(subscriptionsProvider);
         if (mounted) setState(() => _refreshing.remove(s.key));
       }
     }));
+    container.invalidate(subscriptionsProvider);
+    await container.read(subscriptionsProvider.future);
+    if (activeUpdated) {
+      refreshActiveRuntimeIn(container);
+    } else if (activeChecked) {
+      reloadLiveCatalog(container);
+    }
     if (!mounted) return;
     setState(() => _refreshingAll = false);
     if (failure != null && succeeded == 0) {
@@ -202,8 +214,17 @@ class _SubscriptionsScreenState extends ConsumerState<SubscriptionsScreen> {
   }
 
   Future<void> _activate(Subscription s) async {
-    await ref.read(activeSubscriptionKeyProvider.notifier).select(s.key);
-    refreshActiveSubscriptionRuntime(ref, resetCategory: true);
+    final container = ProviderScope.containerOf(context, listen: false);
+    final subs = container.read(subscriptionsProvider).valueOrNull ?? const <Subscription>[];
+    final prevActive = effectiveActiveKey(subs, container.read(activeSubscriptionKeyProvider).valueOrNull);
+    await container.read(activeSubscriptionKeyProvider.notifier).select(s.key);
+    container.read(selectedTypeIdProvider.notifier).select(null);
+    if (prevActive != s.key) {
+      container.invalidate(videoFeedProvider);
+      container.read(catpawRuntimeProvider);
+    } else {
+      refreshActiveRuntimeIn(container);
+    }
     if (mounted) showToast(context.l10n.subscriptionSwitchedTo(s.name));
   }
 

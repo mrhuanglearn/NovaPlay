@@ -975,5 +975,22 @@
         "type": "int"
       }
     }
+  },
+  "subscriptionAutoUpdateFallback": "Auto-update failed for \"{name}\"; loaded cached source",
+  "@subscriptionAutoUpdateFallback": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "subscriptionSyncing": "Syncing subscription…",
+  "subscriptionSyncingProgress": "Syncing subscription {percent}%",
+  "@subscriptionSyncingProgress": {
+    "placeholders": {
+      "percent": {
+        "type": "int"
+      }
+    }
   }
 }

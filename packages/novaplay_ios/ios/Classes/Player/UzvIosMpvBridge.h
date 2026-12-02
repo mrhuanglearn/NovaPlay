@@ -110,6 +110,9 @@ char *uzv_ios_mpv_copy_recent_logs(uzv_mpv_instance *inst);
 /// Converts an mpv error code to a human-readable string.
 const char *uzv_ios_mpv_error_string(int error_code);
 
+/// Reads cumulative received bytes across active non-loopback physical network interfaces (`en*` / `pdp_ip*`).
+uint64_t uzv_ios_read_iface_rx_bytes(void);
+
 #ifdef __cplusplus
 }
 #endif

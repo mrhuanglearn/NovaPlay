@@ -93,9 +93,13 @@ class _AddSubscriptionScreenState extends ConsumerState<AddSubscriptionScreen> {
           added = await service.addCloud(url: _url.text, name: _name.text, locked: _lock);
       }
       // Use container, not ref: if the user left this page during a slow download, ref is unmounted.
-      container.invalidate(subscriptionsProvider);
+      // Persist activeSubscription before invalidating subscriptionsProvider so frames during disk I/O never rebuild
+      // catpawRuntimeProvider with the previous active subscription first.
       await container.read(activeSubscriptionKeyProvider.notifier).select(added.key);
-      refreshActiveRuntimeIn(container, resetCategory: true);
+      container.read(selectedTypeIdProvider.notifier).select(null);
+      container.invalidate(subscriptionsProvider);
+      container.invalidate(videoFeedProvider);
+      container.read(catpawRuntimeProvider);
       if (!mounted) return showToast(l.subscriptionSwitchedTo(added.name));
       showSuccessHud(context, l.added);
       context.pop();

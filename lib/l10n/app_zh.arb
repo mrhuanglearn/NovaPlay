@@ -643,5 +643,8 @@
   "searchTwoColumns": "双列视图",
   "searchOneColumn": "单列视图",
   "searchNoSites": "暂无可用站点，请先添加订阅",
-  "searchSiteTab": "{site} ({count})"
+  "searchSiteTab": "{site} ({count})",
+  "subscriptionAutoUpdateFallback": "「{name}」自动更新失败，已加载本地缓存",
+  "subscriptionSyncing": "正在同步订阅…",
+  "subscriptionSyncingProgress": "正在同步订阅 {percent}%"
 }

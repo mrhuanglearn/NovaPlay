@@ -6,14 +6,16 @@
 
 ## 一、iOS 端架构与专属适配一览
 
-1. **双内核原生播放器 (`packages/novaplay_ios`)**
+1. **三内核原生播放器 (`packages/novaplay_ios`)**
    - **`AVPlayer (SYSTEM)`（默认）**：基于 Apple `VideoToolbox` 系统硬件解码，原生支持 **iOS 系统画中画 (PiP)**、**AirPlay 隔空投屏 (`AVRoutePickerView`)**、锁屏 / 灵动岛播放控制 (`MPNowPlayingInfoCenter`)、DASH 音画分离流及外挂 `.srt` / `.vtt` / `.ass` 字幕。
-   - **`VLC (FFmpeg)` (`MobileVLCKit ~> 3.6.0`)**：基于 `libvlc` + `FFmpeg`，支持 `MKV`、`FLV`、`AVI`、`TS`、`RMVB`、内封 `ASS/SSA` 多轨字幕与多音轨，并支持 **硬件加速开关 (`VideoToolbox` 硬解 / `FFmpeg` 多线程软解)** 动态切换与原地重载续播。
-2. **UI 与「设置 -> 播放器」平台对齐**
-   - iOS 端「设置 -> 播放器」与播放页右上角齿轮抽屉完全对齐 iOS 真实支持的能力：展示 `AVPlayer (SYSTEM)` / `VLC (FFmpeg)` 内核与对应能力说明，隐藏 Android 专属的 `/storage/emulated/0/Fonts` 字体目录项，支持从 iOS「文件 (Files)」App 直接导入本地字幕文件或输入网络字幕 URL。
-   - 进度条拖动等待框居中实时网速、画中画点 `×` 立即通知会话关闭（防止详情页“立即播放”置灰）、长按滑动倍速 (`0.5x ~ 8.0x`)、截图保存系统相册均已完整对齐。
-3. **Node.js 免 JIT 运行时（兼容未越狱个人签 / 企业签 / 巨魔）**
+   - **`MPV (MPV)` (`NovaMpv.xcframework`)**：基于 `libmpv` + `MoltenVK` (`CAMetalLayer`) + `VideoToolbox` 硬解，支持复杂封装与内封/外挂 `ASS/SSA` 字幕渲染，兼容 iOS 15.0+ 部署目标并在横竖屏旋转时同步重建 swapchain 与视口（受 Metal 渲染层限制，选择 MPV 时自动关闭画中画并在切后台时暂停）。
+   - **`VLC (FFmpeg)` (`MobileVLCKit ~> 3.6.0`)**：基于 `libvlc` + `FFmpeg`，支持 `MKV`、`FLV`、`AVI`、`TS`、`RMVB`、内封 `ASS/SSA` 多轨字幕与多音轨，并支持 **硬件加速开关 (`VideoToolbox` 硬解 / `FFmpeg` 多线程软解)** 动态切换、原地重载续播及 `AVPlayer` 失败自动回退。
+2. **UI、方向自适应与「设置 -> 播放器」平台对齐**
+   - iOS 端「设置 -> 播放器」与播放页右上角齿轮抽屉完全对齐 iOS 能力：展示 `AVPlayer (SYSTEM)` / `MPV (MPV)` / `VLC (FFmpeg)` 三内核与对应说明，隐藏 Android 专属的 `/storage/emulated/0/Fonts` 字体目录项，支持从 iOS「文件 (Files)」App 直接导入本地字幕文件或输入网络字幕 URL，并完整支持选集/TMDB 分集、直播 EPG 节目单与片头片尾自动跳过。
+   - 支持视频头尺寸快速探测与 `auto` 自适应横竖屏进入（兼容播放页手动旋转覆盖）、进度条拖动等待框居中实时网速、画中画点 `×` 立即通知会话关闭、长按滑动倍速 (`0.5x ~ 8.0x`)、截图保存系统相册。
+3. **Node.js 免 JIT 运行时与网盘/流代理增强（兼容未越狱个人签 / 企业签 / 巨魔）**
    - 通过 `NodeMobile.xcframework` + `4 MiB` 独立 `pthread` 栈以 `--jitless` 模式启动内嵌 Node 18，无需 `dynamic-codesigning` 等受限权限即可在未越狱 iOS 15 ~ iOS 18+ 上运行 `catpaw` 与本地弹幕服务。
+   - 内置 `--jitless` 环境 `fetch` / `WebAssembly` polyfill 与详情页热路径加速、HTTP 403 可见 WebView 验证（合并 `WKHTTPCookieStore` 与 `document.cookie` 实时回注）、10 网盘提取与 123 盘登录缓存，以及 UDF 蓝光原盘 ISO → 可拖动 M2TS 并行分块流代理。
 
 ---
 
@@ -26,8 +28,8 @@
 仓库已内置工作流 `.github/workflows/build-ios-ipa.yml`：
 1. 将代码推送到 GitHub 仓库（私有仓库同样支持）。
 2. 打开 GitHub 仓库页面 -> **Actions** -> **Build NovaPlay iOS 15+ IPA** -> 点击右侧 **Run workflow**：
-   - `include_vlc = true`（默认）：打包包含 `AVPlayer + VLC (MobileVLCKit)` 双内核完整版 `novaplay-0.1.0-ios15-arm64.ipa`。
-   - `include_vlc = false`：打包仅含 `AVPlayer` 的轻量版 `novaplay-0.1.0-ios15-arm64-slim.ipa`。
+   - `include_mpv = true` 且 `include_vlc = true`（默认）：打包包含 `AVPlayer + MPV (NovaMpv) + VLC (MobileVLCKit)` 三内核完整版 `novaplay-0.1.0-ios15-arm64.ipa`。
+   - 可按需单独关闭 `include_mpv` 或 `include_vlc`；两者同时设为 `false` 时输出仅含 `AVPlayer` 的轻量版 `novaplay-0.1.0-ios15-arm64-slim.ipa`。
 3. 构建完成后在工作流底部的 **Artifacts (`novaplay-ios15-ipa`)** 下载 `.ipa`（若推送 `v*` 标签如 `v0.1.0`，还会自动发布到 GitHub Releases）。
 
 ### 方式 B：在 macOS 本地一行命令打包
@@ -36,6 +38,7 @@
 
 ```bash
 cd uzv-reimpl/flutter_app
+# 默认启用 MPV 与 VLC；可通过 NOVAPLAY_WITH_MPV=0 / NOVAPLAY_WITH_VLC=0 按需裁剪
 bash ios/scripts/package_ipa.sh
 ```
 

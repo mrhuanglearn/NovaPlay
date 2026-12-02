@@ -5,6 +5,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <sys/socket.h>
+#endif
 
 typedef struct mpv_handle mpv_handle;
 
@@ -522,4 +527,67 @@ const char *uzv_ios_mpv_error_string(int error_code) {
     }
     const char *s = g_mpv.mpv_error_string(error_code);
     return s ? s : "unknown mpv error";
+}
+
+typedef struct {
+    const char *name;
+    unsigned int flags;
+    bool is_link;
+    uint64_t ibytes;
+} UzvIfaceRxSample;
+
+static bool uzv_is_primary_net_iface(const char *name) {
+    if (!name) return false;
+    return strncmp(name, "en", 2) == 0 || strncmp(name, "pdp_ip", 6) == 0;
+}
+
+static uint64_t uzv_ios_sum_iface_rx_samples(
+    const UzvIfaceRxSample *samples,
+    size_t count,
+    unsigned int iff_up_mask,
+    unsigned int iff_loopback_mask
+) {
+    if (!samples || count == 0) return 0;
+    uint64_t primary_sum = 0;
+    bool has_primary = false;
+    uint64_t fallback_sum = 0;
+    for (size_t i = 0; i < count; i++) {
+        const UzvIfaceRxSample *s = &samples[i];
+        if (!s->is_link || !s->name) continue;
+        if ((s->flags & iff_up_mask) == 0) continue;
+        if ((s->flags & iff_loopback_mask) != 0) continue;
+        if (strncmp(s->name, "lo", 2) == 0) continue;
+        if (uzv_is_primary_net_iface(s->name)) {
+            primary_sum += s->ibytes;
+            has_primary = true;
+        } else if (strncmp(s->name, "utun", 4) != 0 && strncmp(s->name, "ipsec", 5) != 0) {
+            fallback_sum += s->ibytes;
+        }
+    }
+    return has_primary ? primary_sum : fallback_sum;
+}
+
+uint64_t uzv_ios_read_iface_rx_bytes(void) {
+#ifdef __APPLE__
+    struct ifaddrs *addrs = NULL;
+    if (getifaddrs(&addrs) != 0 || !addrs) return 0;
+    UzvIfaceRxSample samples[64];
+    size_t count = 0;
+    for (struct ifaddrs *ifa = addrs; ifa != NULL && count < 64; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || !ifa->ifa_data || !ifa->ifa_name) continue;
+        if (ifa->ifa_addr->sa_family != AF_LINK) continue;
+        const struct if_data *ifd = (const struct if_data *)ifa->ifa_data;
+        samples[count].name = ifa->ifa_name;
+        samples[count].flags = ifa->ifa_flags;
+        samples[count].is_link = true;
+        samples[count].ibytes = (uint64_t)ifd->ifi_ibytes;
+        count++;
+    }
+    uint64_t total = uzv_ios_sum_iface_rx_samples(samples, count, IFF_UP, IFF_LOOPBACK);
+    freeifaddrs(addrs);
+    return total;
+#else
+    (void)uzv_ios_sum_iface_rx_samples;
+    return 0;
+#endif
 }

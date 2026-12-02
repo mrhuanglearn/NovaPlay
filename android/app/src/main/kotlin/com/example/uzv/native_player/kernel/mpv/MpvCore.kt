@@ -46,6 +46,7 @@ class MpvCore(
 
     /** True between `load` and the START_FILE of the new file: an END_FILE seen in that window belongs to the old file. */
     @Volatile private var awaitingStart = false
+    @Volatile private var pendingInitialStartMs = 0L
     @Volatile private var running = false
     private var lastState = "idle"
     private var lastVideoSize: Pair<Int, Int>? = null
@@ -118,6 +119,7 @@ class MpvCore(
         seeking = false
         lastVideoSize = null
         userPaused = false // a new file always starts playing (Exo: playWhenReady = true); `pause` is a sticky option in mpv
+        pendingInitialStartMs = startMs.coerceAtLeast(0)
         positionSec = startMs.coerceAtLeast(0) / 1000.0
         durationSec = 0.0
 
@@ -239,6 +241,7 @@ class MpvCore(
     fun seekTo(ms: Long) {
         val h = handle
         if (h == 0L) return
+        pendingInitialStartMs = 0L
         val sec = ms.coerceAtLeast(0) / 1000.0
         seeking = true
         api.command(h, arrayOf("seek", String.format(java.util.Locale.ROOT, "%.3f", sec), "absolute"))
@@ -337,6 +340,19 @@ class MpvCore(
     private fun onFileLoaded() {
         val h = handle
         if (h == 0L) return
+        api.getProperty(h, "duration", MpvFormat.DOUBLE).takeIf { !it.isNaN() && it > 0 }?.let { durationSec = it }
+        val initialStartMs = pendingInitialStartMs
+        pendingInitialStartMs = 0L
+        if (initialStartMs >= 1_500L) {
+            val pos = api.getProperty(h, "time-pos", MpvFormat.DOUBLE)
+            val curMs = if (!pos.isNaN() && pos >= 0) Math.round(pos * 1000.0) else 0L
+            val durMs = Math.round(durationSec * 1000.0)
+            if (curMs < 1_500L && kotlin.math.abs(curMs - initialStartMs) > 1_500L && (durMs <= 0L || durMs > initialStartMs + 15_000L)) {
+                seeking = true
+                positionSec = initialStartMs / 1000.0
+                api.command(h, arrayOf("seek", MpvOptions.startValue(initialStartMs), "absolute"))
+            }
+        }
         pendingAudioAdd?.let { api.command(h, arrayOf("audio-add", it, "select")) }
         pendingAudioAdd = null
         for (s in sidecars) {
@@ -401,6 +417,9 @@ class MpvCore(
             }
             MpvEvent.PLAYBACK_RESTART -> {
                 seeking = false
+                if (durationSec <= 0.0) {
+                    api.getProperty(h, "duration", MpvFormat.DOUBLE).takeIf { !it.isNaN() && it > 0 }?.let { durationSec = it }
+                }
                 if (pendingSidecarSelect) applyTrackPreferences()
                 publishState()
             }

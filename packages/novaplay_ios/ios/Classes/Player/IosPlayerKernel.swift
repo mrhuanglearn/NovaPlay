@@ -315,12 +315,15 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
 
   private var timeObserver: Any?
   private var statusObs: NSKeyValueObservation?
+  private var durationObs: NSKeyValueObservation?
   private var timeControlObs: NSKeyValueObservation?
   private var bufferEmptyObs: NSKeyValueObservation?
   private var likelyToKeepUpObs: NSKeyValueObservation?
   private var presentationSizeObs: NSKeyValueObservation?
   private var endObserver: NSObjectProtocol?
   private var failedEndObserver: NSObjectProtocol?
+  private var avPendingInitialStartMs: Int64 = 0
+  private var avAppliedInitialSeek: Bool = true
   private var shiftedSidecarIndexForCurrentItem: Bool = false
   private var cachedAvEmbeddedSubtitles: [AVMediaSelectionOption] = []
 
@@ -358,10 +361,17 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
   private var isSeeking: Bool = false
   private var seekSerial: UInt64 = 0
   private var shouldAutoPlay: Bool = true
+  private var avAwaitingFrameAfterSeek: Bool = false
+  private var avPostSeekAnchorSec: Double = .nan
+  private var vlcAwaitingFrameAfterSeek: Bool = false
+  private var vlcPostSeekAnchorMs: Int64?
 
   private var lastBytesTotal: Int64 = -1
   private var lastProxyBytesTotal: Int64 = -1
   private var lastBytesSampleTime: TimeInterval = 0
+  private var lastIfaceRxBytes: UInt64 = 0
+  private var lastIfaceSampleTime: TimeInterval = 0
+  private var lastFallbackIfaceSpeed: Double = 0
 
   private struct ActiveLoadContext {
     let generation: UInt64
@@ -669,6 +679,21 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
     appLifecycleObservers = [bgObs, fgObs, activeObs, audioIntObs, audioResetObs]
   }
 
+  private func syncAvDuration(from item: AVPlayerItem?) {
+    guard let item = item else { return }
+    let dur = CMTimeGetSeconds(item.duration)
+    if dur.isFinite && dur > 0 {
+      durationMs = Int64((dur * 1000.0).rounded())
+      return
+    }
+    if item.asset.statusOfValue(forKey: "duration", error: nil) == .loaded {
+      let assetDur = CMTimeGetSeconds(item.asset.duration)
+      if assetDur.isFinite && assetDur > 0 {
+        durationMs = Int64((assetDur * 1000.0).rounded())
+      }
+    }
+  }
+
   private func attachAvPeriodicObserver() {
     let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
     timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
@@ -679,12 +704,7 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
         self.positionMs = Int64(sec * 1000.0)
       }
       if let item = self.avPlayer.currentItem {
-        let dur = CMTimeGetSeconds(item.duration)
-        if dur.isFinite && dur > 0 {
-          self.durationMs = Int64(dur * 1000.0)
-        } else {
-          self.durationMs = 0
-        }
+        self.syncAvDuration(from: item)
         if let firstRange = item.loadedTimeRanges.first?.timeRangeValue {
           let endSec = CMTimeGetSeconds(CMTimeAdd(firstRange.start, firstRange.duration))
           if endSec.isFinite && endSec >= 0 {
@@ -692,15 +712,72 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
           }
         }
       }
+      self.syncStateFromAvPlayer()
       self.sampleAvDownloadSpeed(from: self.avPlayer.currentItem)
       self.updateCurrentSidecarCue()
       self.delegate?.kernelDidUpdateMetrics()
     }
   }
 
+  private func resetSpeedSamplingWindow() {
+    let now = CACurrentMediaTime()
+    lastBytesTotal = -1
+    lastProxyBytesTotal = IosStreamProxy.shared.totalUpstreamBytesRead()
+    lastBytesSampleTime = now
+    lastIfaceRxBytes = uzv_ios_read_iface_rx_bytes()
+    lastIfaceSampleTime = now
+    lastFallbackIfaceSpeed = 0
+    downloadBytesPerSec = 0
+  }
+
+  private func sampleFallbackInterfaceSpeed(now: TimeInterval) {
+    guard state == "buffering", activeLoad?.cleanUrl.isFileURL == false else { return }
+    let rxNow = uzv_ios_read_iface_rx_bytes()
+    if lastIfaceRxBytes > 0 && lastIfaceSampleTime > 0 && rxNow >= lastIfaceRxBytes {
+      let dt = now - lastIfaceSampleTime
+      if dt >= 0.25 {
+        let delta = Double(rxNow - lastIfaceRxBytes) / dt
+        lastFallbackIfaceSpeed = delta > 0 ? delta : 0
+        lastIfaceRxBytes = rxNow
+        lastIfaceSampleTime = now
+      }
+    } else if lastIfaceSampleTime <= 0 || (now - lastIfaceSampleTime) >= 0.25 {
+      lastFallbackIfaceSpeed = 0
+      lastIfaceRxBytes = rxNow
+      lastIfaceSampleTime = now
+    }
+    if lastFallbackIfaceSpeed > 0 {
+      downloadBytesPerSec = lastFallbackIfaceSpeed
+    }
+  }
+
+  func pollPlaybackMetrics() {
+    let now = CACurrentMediaTime()
+    switch activeKernelId {
+    case "avplayer":
+      if let item = avPlayer.currentItem {
+        syncAvDuration(from: item)
+        if let firstRange = item.loadedTimeRanges.first?.timeRangeValue {
+          let endSec = CMTimeGetSeconds(CMTimeAdd(firstRange.start, firstRange.duration))
+          if endSec.isFinite && endSec >= 0 {
+            bufferedMs = Int64(endSec * 1000.0)
+          }
+        }
+      }
+      syncStateFromAvPlayer()
+      sampleAvDownloadSpeed(from: avPlayer.currentItem)
+    case "mpv":
+      if state == "buffering" && downloadBytesPerSec <= 0 {
+        sampleFallbackInterfaceSpeed(now: now)
+      }
+    default:
+      break
+    }
+  }
+
   private func sampleAvDownloadSpeed(from item: AVPlayerItem?) {
     let now = CACurrentMediaTime()
-    guard now - lastBytesSampleTime >= 0.5 else { return }
+    guard now - lastBytesSampleTime >= 0.45 else { return }
     let prevTime = lastBytesSampleTime
     lastBytesSampleTime = now
 
@@ -717,29 +794,33 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
       }
     }
 
-    guard let item = item, let events = item.accessLog()?.events, !events.isEmpty else {
-      downloadBytesPerSec = 0
-      return
-    }
-    let totalBytes = events.reduce(Int64(0)) { acc, ev in
-      acc + max(0, ev.numberOfBytesTransferred)
-    }
-    if lastBytesTotal >= 0 && prevTime > 0 && totalBytes >= lastBytesTotal {
-      let dt = max(0.2, now - prevTime)
-      let delta = Double(totalBytes - lastBytesTotal) / dt
-      if delta > 0 {
-        downloadBytesPerSec = delta
-      } else if let lastEv = events.last, lastEv.observedBitrate.isFinite && lastEv.observedBitrate > 0 && state == "buffering" {
+    if let item = item, let events = item.accessLog()?.events, !events.isEmpty {
+      let totalBytes = events.reduce(Int64(0)) { acc, ev in
+        acc + max(0, ev.numberOfBytesTransferred)
+      }
+      if lastBytesTotal >= 0 && prevTime > 0 && totalBytes >= lastBytesTotal {
+        let dt = max(0.2, now - prevTime)
+        let delta = Double(totalBytes - lastBytesTotal) / dt
+        if delta > 0 {
+          downloadBytesPerSec = delta
+        } else if let lastEv = events.last, lastEv.observedBitrate.isFinite && lastEv.observedBitrate > 0 && state == "buffering" {
+          downloadBytesPerSec = lastEv.observedBitrate / 8.0
+        } else {
+          downloadBytesPerSec = 0
+        }
+      } else if let lastEv = events.last, lastEv.observedBitrate.isFinite && lastEv.observedBitrate > 0 {
         downloadBytesPerSec = lastEv.observedBitrate / 8.0
       } else {
         downloadBytesPerSec = 0
       }
-    } else if let lastEv = events.last, lastEv.observedBitrate.isFinite && lastEv.observedBitrate > 0 {
-      downloadBytesPerSec = lastEv.observedBitrate / 8.0
+      lastBytesTotal = totalBytes
     } else {
       downloadBytesPerSec = 0
     }
-    lastBytesTotal = totalBytes
+
+    if downloadBytesPerSec <= 0 {
+      sampleFallbackInterfaceSpeed(now: now)
+    }
   }
 
   // MARK: - Load Media
@@ -757,10 +838,7 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
     cancelPendingProbe?()
     cancelPendingProbe = nil
 
-    lastBytesTotal = -1
-    lastProxyBytesTotal = IosStreamProxy.shared.totalUpstreamBytesRead()
-    lastBytesSampleTime = CACurrentMediaTime()
-    downloadBytesPerSec = 0
+    resetSpeedSamplingWindow()
     positionMs = max(0, startMs)
     durationMs = 0
     bufferedMs = 0
@@ -771,6 +849,10 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
     selectedAudioIdx = -1
     shouldAutoPlay = autoPlay
     isSeeking = false
+    avAwaitingFrameAfterSeek = false
+    avPostSeekAnchorSec = .nan
+    vlcAwaitingFrameAfterSeek = false
+    vlcPostSeekAnchorMs = nil
     seekSerial &+= 1
     didAutoFallbackFromAv = false
     didAutoFallbackToVlc = false
@@ -1186,7 +1268,7 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
       }
     }
     let asset = AVURLAsset(url: mediaURL, options: assetOptions)
-    let asyncKeys = ["tracks", "availableMediaCharacteristicsWithMediaSelectionOptions"]
+    let asyncKeys = ["tracks", "duration", "availableMediaCharacteristicsWithMediaSelectionOptions"]
     asset.loadValuesAsynchronously(forKeys: asyncKeys) { [weak self, weak asset] in
       DispatchQueue.main.async {
         guard let self = self,
@@ -1194,16 +1276,18 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
               let asset = asset,
               let curItem = self.avPlayer.currentItem,
               curItem.asset === asset else { return }
+        self.syncAvDuration(from: curItem)
         self.refreshAvLoadedAssetMetadata(on: curItem)
       }
     }
     let item = AVPlayerItem(asset: asset)
     item.audioTimePitchAlgorithm = .timeDomain
     item.preferredForwardBufferDuration = 4.0
-    if startMs > 0 {
-      let target = CMTime(value: startMs, timescale: 1000)
-      let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
-      item.seek(to: target, toleranceBefore: tol, toleranceAfter: tol, completionHandler: nil)
+    avPendingInitialStartMs = max(0, startMs)
+    avAppliedInitialSeek = (avPendingInitialStartMs == 0)
+    if avPendingInitialStartMs > 0 {
+      positionMs = avPendingInitialStartMs
+      isSeeking = true
     }
 
     let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
@@ -1250,7 +1334,7 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
         secondaryAudioPlayer = AVPlayer(playerItem: aItem)
       }
     }
-    if shouldAutoPlay && !isAppInBackground {
+    if avPendingInitialStartMs == 0 && shouldAutoPlay && !isAppInBackground {
       play()
     }
   }
@@ -1321,6 +1405,9 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
 
     vlcPendingStartMs = max(0, startMs)
     vlcAppliedInitialSeek = (vlcPendingStartMs == 0)
+    if vlcPendingStartMs > 0 {
+      media.addOption(String(format: ":start-time=%.3f", locale: Locale(identifier: "en_US_POSIX"), Double(vlcPendingStartMs) / 1000.0))
+    }
     vlcLoadedViaProxy = isOwnProxy
     player.media = media
     vlcPlayer = player
@@ -1382,15 +1469,15 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
 
   private func sampleVlcMetrics() {
     guard isUsingVlc, let player = vlcPlayer else { return }
+    let mediaLen: VLCTime? = player.media?.length
+    if let len = mediaLen?.intValue, len > 0 {
+      durationMs = Int64(len)
+    }
     let activeStream = (state == "playing" || state == "paused")
-    if activeStream {
+    if activeStream && !isSeeking && !vlcAwaitingFrameAfterSeek {
       let curTime: VLCTime? = player.time
       if let rawMs = curTime?.intValue, rawMs >= 0 {
         positionMs = Int64(rawMs)
-      }
-      let mediaLen: VLCTime? = player.media?.length
-      if let len = mediaLen?.intValue, len > 0 {
-        durationMs = Int64(len)
       }
       let sz = player.videoSize
       if sz.width > 0 && sz.height > 0 && sz != videoSize {
@@ -1410,7 +1497,7 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
       }
       lastProxyBytesTotal = proxyTotal
       lastBytesSampleTime = now
-    } else if activeStream, let media = player.media {
+    } else if (activeStream || state == "buffering"), let media = player.media {
       let totalRead = Int64(max(0, media.numberOfReadBytesOnInput))
       if lastBytesTotal >= 0 && lastBytesSampleTime > 0 && totalRead >= lastBytesTotal {
         let dt = max(0.2, now - lastBytesSampleTime)
@@ -1429,6 +1516,9 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
       }
       lastBytesTotal = totalRead
       lastBytesSampleTime = now
+    }
+    if downloadBytesPerSec <= 0 {
+      sampleFallbackInterfaceSpeed(now: now)
     }
     updateCurrentSidecarCue()
     delegate?.kernelDidUpdateMetrics()
@@ -1476,6 +1566,9 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
       }
     } else {
       downloadBytesPerSec = engine.downloadBytesPerSec
+    }
+    if downloadBytesPerSec <= 0 {
+      sampleFallbackInterfaceSpeed(now: CACurrentMediaTime())
     }
     updateCurrentSidecarCue()
     delegate?.kernelDidUpdateMetrics()
@@ -1747,9 +1840,10 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
   private func observeAvItem(_ item: AVPlayerItem, startMs: Int64) {
     statusObs = item.observe(\.status, options: [.new, .initial]) { [weak self] it, _ in
       DispatchQueue.main.async {
-        guard let self = self, self.isUsingAvPlayer else { return }
+        guard let self = self, self.isUsingAvPlayer, it === self.avPlayer.currentItem else { return }
         switch it.status {
         case .readyToPlay:
+          self.syncAvDuration(from: it)
           let readySz = it.presentationSize
           if readySz.width > 0 && readySz.height > 0 && readySz != self.videoSize {
             self.videoSize = readySz
@@ -1757,29 +1851,50 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
             self.delegate?.kernelDidUpdateMetrics()
           }
           self.refreshAvLoadedAssetMetadata(on: it)
-          guard self.isUsingAvPlayer else { return }
+          guard self.isUsingAvPlayer, it === self.avPlayer.currentItem else { return }
           let codec = self.videoCodecName ?? "unknown"
           playerUsbLog.notice("[NovaPlay][Player] AVPlayer readyToPlay codec=\(codec, privacy: .public)")
-          let curSec = CMTimeGetSeconds(it.currentTime())
-          let alreadyNearStart = startMs > 0 && curSec.isFinite && abs(curSec * 1000.0 - Double(startMs)) <= 1500.0
-          if startMs > 0 && !alreadyNearStart {
-            let target = CMTime(value: startMs, timescale: 1000)
+          if !self.avAppliedInitialSeek && self.avPendingInitialStartMs > 0 {
+            self.avAppliedInitialSeek = true
+            let targetStartMs = self.avPendingInitialStartMs
+            self.avPendingInitialStartMs = 0
+            if self.durationMs > 0 && self.durationMs <= targetStartMs + 15_000 {
+              self.isSeeking = false
+              self.positionMs = 0
+              if self.shouldAutoPlay && !self.isAppInBackground {
+                self.play()
+              } else {
+                self.syncStateFromAvPlayer()
+              }
+              return
+            }
+            let target = CMTime(value: targetStartMs, timescale: 1000)
             let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
             self.isSeeking = true
             self.seekSerial &+= 1
             let serial = self.seekSerial
-            it.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+            self.avPlayer.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
               DispatchQueue.main.async {
-                guard let self = self, self.isUsingAvPlayer, serial == self.seekSerial else { return }
+                guard let self = self,
+                      self.isUsingAvPlayer,
+                      it === self.avPlayer.currentItem,
+                      serial == self.seekSerial else { return }
                 self.isSeeking = false
-                if self.shouldAutoPlay {
+                if let sec = self.secondaryAudioPlayer {
+                  sec.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
+                }
+                self.updateCurrentSidecarCue()
+                if self.shouldAutoPlay && !self.isAppInBackground {
+                  let landedSec = CMTimeGetSeconds(self.avPlayer.currentTime())
+                  self.avPostSeekAnchorSec = (landedSec.isFinite && landedSec >= 0) ? landedSec : (Double(targetStartMs) / 1000.0)
+                  self.avAwaitingFrameAfterSeek = true
                   self.play()
                 } else {
                   self.syncStateFromAvPlayer()
                 }
               }
             }
-          } else if self.shouldAutoPlay {
+          } else if self.shouldAutoPlay && !self.isAppInBackground && !self.isSeeking && self.avPlayer.timeControlStatus == .paused {
             self.play()
           }
         case .failed:
@@ -1803,9 +1918,20 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
       }
     }
 
+    durationObs = item.observe(\.duration, options: [.new, .initial]) { [weak self] it, _ in
+      DispatchQueue.main.async {
+        guard let self = self, self.isUsingAvPlayer, it === self.avPlayer.currentItem else { return }
+        let prevDur = self.durationMs
+        self.syncAvDuration(from: it)
+        if self.durationMs != prevDur {
+          self.delegate?.kernelDidUpdateMetrics()
+        }
+      }
+    }
+
     presentationSizeObs = item.observe(\.presentationSize, options: [.new, .initial]) { [weak self] it, _ in
       DispatchQueue.main.async {
-        guard let self = self, self.isUsingAvPlayer else { return }
+        guard let self = self, self.isUsingAvPlayer, it === self.avPlayer.currentItem else { return }
         let sz = it.presentationSize
         guard sz.width > 0 && sz.height > 0 else { return }
         self.videoSize = sz
@@ -1832,6 +1958,10 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
       queue: .main
     ) { [weak self] _ in
       guard let self = self, self.isUsingAvPlayer else { return }
+      self.seekSerial &+= 1
+      self.isSeeking = false
+      self.avAwaitingFrameAfterSeek = false
+      self.avPostSeekAnchorSec = .nan
       self.secondaryAudioPlayer?.pause()
       self.updateState("ended")
     }
@@ -1917,9 +2047,45 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
     }
   }
 
+  private func checkAvPostSeekProgress() {
+    guard avAwaitingFrameAfterSeek else { return }
+    if !shouldAutoPlay || avPlayer.timeControlStatus == .paused {
+      avAwaitingFrameAfterSeek = false
+      avPostSeekAnchorSec = .nan
+      return
+    }
+    let curSec = CMTimeGetSeconds(avPlayer.currentTime())
+    guard curSec.isFinite && curSec >= 0 else { return }
+    if !avPostSeekAnchorSec.isFinite || curSec < avPostSeekAnchorSec {
+      avPostSeekAnchorSec = curSec
+      return
+    }
+    let advanced = curSec - avPostSeekAnchorSec
+    if advanced >= 0.06 {
+      avAwaitingFrameAfterSeek = false
+      avPostSeekAnchorSec = .nan
+    } else if advanced >= 0.01,
+              avPlayer.timeControlStatus == .playing,
+              avPlayer.currentItem?.isPlaybackLikelyToKeepUp == true,
+              avPlayer.currentItem?.isPlaybackBufferEmpty == false {
+      avAwaitingFrameAfterSeek = false
+      avPostSeekAnchorSec = .nan
+    }
+  }
+
   private func syncStateFromAvPlayer() {
     guard isUsingAvPlayer else { return }
-    if isSeeking {
+    if state == "ended" && !isSeeking && !avAwaitingFrameAfterSeek && avPlayer.timeControlStatus == .paused {
+      return
+    }
+    checkAvPostSeekProgress()
+    if isSeeking || avAwaitingFrameAfterSeek {
+      updateState("buffering")
+      return
+    }
+    if avPlayer.timeControlStatus != .paused,
+       avPlayer.currentItem?.isPlaybackBufferEmpty == true,
+       avPlayer.currentItem?.isPlaybackLikelyToKeepUp != true {
       updateState("buffering")
       return
     }
@@ -1979,13 +2145,20 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
       #if canImport(MobileVLCKit)
       vlcPlayer?.play()
       vlcPlayer?.rate = speed
-      updateState("playing")
+      if !isSeeking && !vlcAwaitingFrameAfterSeek {
+        updateState("playing")
+      }
       #endif
     }
   }
 
   func pause() {
     shouldAutoPlay = false
+    isSeeking = false
+    avAwaitingFrameAfterSeek = false
+    avPostSeekAnchorSec = .nan
+    vlcAwaitingFrameAfterSeek = false
+    vlcPostSeekAnchorMs = nil
     switch activeKernelId {
     case "avplayer":
       avPlayer.pause()
@@ -2002,36 +2175,78 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
 
   func seekTo(_ ms: Int64) {
     let clamped = durationMs > 0 ? min(max(0, ms), durationMs) : max(0, ms)
+    avAppliedInitialSeek = true
+    avPendingInitialStartMs = 0
+    #if canImport(MobileVLCKit)
+    vlcAppliedInitialSeek = true
+    vlcPendingStartMs = 0
+    #endif
     positionMs = clamped
     isSeeking = true
+    resetSpeedSamplingWindow()
     updateState("buffering")
 
     switch activeKernelId {
     case "avplayer":
       let target = CMTime(value: clamped, timescale: 1000)
+      let isHls = activeLoad?.proxiedUrl?.pathExtension.lowercased() == "m3u8"
+        || activeLoad?.cleanUrl.pathExtension.lowercased() == "m3u8"
+        || activeLoad?.proxiedUrl?.absoluteString.contains("kind=hls") == true
+      let tol = isHls ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
       seekSerial &+= 1
       let serial = seekSerial
-      avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+      avAwaitingFrameAfterSeek = shouldAutoPlay
+      avPostSeekAnchorSec = .nan
+      avPlayer.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
         DispatchQueue.main.async {
           // Only the latest seek serial may end the buffering state; clear isSeeking even if AVPlayer interrupted the seek
           guard let self = self, self.isUsingAvPlayer, serial == self.seekSerial else { return }
           self.isSeeking = false
           if let sec = self.secondaryAudioPlayer {
-            sec.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            sec.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
           }
           self.updateCurrentSidecarCue()
           if self.shouldAutoPlay {
-            self.resumeAvPlaybackWithStallProtection()
+            let landedSec = CMTimeGetSeconds(self.avPlayer.currentTime())
+            self.avPostSeekAnchorSec = (landedSec.isFinite && landedSec >= 0) ? landedSec : (Double(clamped) / 1000.0)
+            self.avAwaitingFrameAfterSeek = true
+            if self.avPlayer.currentItem?.isPlaybackLikelyToKeepUp == true && self.avPlayer.currentItem?.isPlaybackBufferEmpty == false {
+              self.resumeAvPlaybackWithStallProtection()
+            } else {
+              if #available(iOS 16.0, *) {
+                self.avPlayer.defaultRate = self.speed
+                self.secondaryAudioPlayer?.defaultRate = self.speed
+              }
+              self.avPlayer.play()
+              if abs(self.speed - 1.0) > 0.001 {
+                self.avPlayer.rate = self.speed
+              }
+              if let sec = self.secondaryAudioPlayer {
+                sec.play()
+                if abs(self.speed - 1.0) > 0.001 {
+                  sec.rate = self.speed
+                }
+              }
+            }
+          } else {
+            self.avAwaitingFrameAfterSeek = false
+            self.avPostSeekAnchorSec = .nan
           }
           self.syncStateFromAvPlayer()
         }
       }
     case "mpv":
       isSeeking = false
+      avAwaitingFrameAfterSeek = false
+      vlcAwaitingFrameAfterSeek = false
       mpvEngine?.seekTo(clamped)
       updateCurrentSidecarCue()
     default:
       #if canImport(MobileVLCKit)
+      seekSerial &+= 1
+      let serial = seekSerial
+      vlcAwaitingFrameAfterSeek = shouldAutoPlay
+      vlcPostSeekAnchorMs = nil
       if let player = vlcPlayer {
         let seekTime: VLCTime? = VLCTime(number: NSNumber(value: clamped))
         if let st = seekTime {
@@ -2039,14 +2254,16 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
         }
       }
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-        guard let self = self, self.isUsingVlc else { return }
+        guard let self = self, self.isUsingVlc, self.seekSerial == serial, self.state != "ended" else { return }
         self.isSeeking = false
         self.updateCurrentSidecarCue()
         if self.shouldAutoPlay {
           self.vlcPlayer?.play()
           self.vlcPlayer?.rate = self.speed
-          // stay "buffering": VLC's own .playing / time-changed callback flips it once frames actually flow
+          // stay "buffering": VLC's time-changed callback clears vlcAwaitingFrameAfterSeek once post-seek frames advance
         } else {
+          self.vlcAwaitingFrameAfterSeek = false
+          self.vlcPostSeekAnchorMs = nil
           self.updateState("paused")
         }
       }
@@ -2511,7 +2728,10 @@ final class IosPlayerKernel: NSObject, AVPictureInPictureControllerDelegate, Ios
 
   private func cleanupAvItemObservers() {
     cachedAvEmbeddedSubtitles = []
+    avPendingInitialStartMs = 0
+    avAppliedInitialSeek = true
     statusObs?.invalidate(); statusObs = nil
+    durationObs?.invalidate(); durationObs = nil
     presentationSizeObs?.invalidate(); presentationSizeObs = nil
     bufferEmptyObs?.invalidate(); bufferEmptyObs = nil
     likelyToKeepUpObs?.invalidate(); likelyToKeepUpObs = nil
@@ -2605,11 +2825,7 @@ extension IosPlayerKernel: VLCMediaPlayerDelegate {
       guard let self = self, self.isUsingVlc, let player = self.vlcPlayer else { return }
       switch player.state {
       case .opening, .buffering:
-        if player.isPlaying {
-          self.updateState("playing")
-        } else {
-          self.updateState("buffering")
-        }
+        self.updateState("buffering")
       case .playing:
         self.vlcOpenWatchdog?.cancel()
         self.vlcOpenWatchdog = nil
@@ -2618,11 +2834,26 @@ extension IosPlayerKernel: VLCMediaPlayerDelegate {
           let hw = self.hwDecode
           playerUsbLog.notice("[NovaPlay][Player] VLC playing viaProxy=\(viaProxy, privacy: .public) hw=\(hw, privacy: .public)")
         }
+        let mediaLen: VLCTime? = player.media?.length
+        if let len = mediaLen?.intValue, len > 0 {
+          self.durationMs = Int64(len)
+        }
         if !self.vlcAppliedInitialSeek && self.vlcPendingStartMs > 0 {
-          self.vlcAppliedInitialSeek = true
-          let initialTime: VLCTime? = VLCTime(number: NSNumber(value: self.vlcPendingStartMs))
-          if let st = initialTime {
-            player.time = st
+          let curVal = Int64(player.time.intValue)
+          if curVal >= self.vlcPendingStartMs - 1_500 {
+            self.vlcAppliedInitialSeek = true
+            self.vlcPendingStartMs = 0
+          } else if player.isSeekable {
+            self.vlcAppliedInitialSeek = true
+            let pending = self.vlcPendingStartMs
+            self.vlcPendingStartMs = 0
+            if self.durationMs <= 0 || self.durationMs > pending + 15_000 {
+              if let st = VLCTime(number: NSNumber(value: pending)) {
+                player.time = st
+              }
+            } else {
+              self.positionMs = 0
+            }
           }
         }
         player.rate = self.speed
@@ -2634,16 +2865,25 @@ extension IosPlayerKernel: VLCMediaPlayerDelegate {
           }
         }
         self.refreshVlcTracksCache()
-        self.updateState("playing")
+        if !self.isSeeking && !self.vlcAwaitingFrameAfterSeek {
+          self.updateState("playing")
+        }
         self.delegate?.kernelDidUpdateMetrics()
       case .paused:
         self.vlcOpenWatchdog?.cancel()
         self.vlcOpenWatchdog = nil
+        self.isSeeking = false
+        self.vlcAwaitingFrameAfterSeek = false
+        self.vlcPostSeekAnchorMs = nil
         self.refreshVlcTracksCache()
         self.updateState("paused")
       case .ended:
         self.vlcOpenWatchdog?.cancel()
         self.vlcOpenWatchdog = nil
+        self.seekSerial &+= 1
+        self.isSeeking = false
+        self.vlcAwaitingFrameAfterSeek = false
+        self.vlcPostSeekAnchorMs = nil
         self.updateState("ended")
       case .error:
         self.vlcOpenWatchdog?.cancel()
@@ -2717,10 +2957,46 @@ extension IosPlayerKernel: VLCMediaPlayerDelegate {
     DispatchQueue.main.async { [weak self] in
       guard let self = self, self.isUsingVlc, let player = self.vlcPlayer else { return }
       let curTime: VLCTime? = player.time
-      if let ms = curTime?.intValue, ms >= 0 { self.positionMs = Int64(ms) }
+      if !self.isSeeking, let ms = curTime?.intValue, ms >= 0 {
+        let pos = Int64(ms)
+        if self.vlcAwaitingFrameAfterSeek {
+          if !self.shouldAutoPlay {
+            self.vlcAwaitingFrameAfterSeek = false
+            self.vlcPostSeekAnchorMs = nil
+          } else if let anchor = self.vlcPostSeekAnchorMs {
+            if pos > anchor {
+              self.vlcAwaitingFrameAfterSeek = false
+              self.vlcPostSeekAnchorMs = nil
+            } else if pos < anchor {
+              self.vlcPostSeekAnchorMs = pos
+            }
+          } else if player.isPlaying {
+            self.vlcPostSeekAnchorMs = pos
+          }
+        }
+        if !self.vlcAwaitingFrameAfterSeek {
+          self.positionMs = pos
+        }
+      }
       let mediaLen: VLCTime? = player.media?.length
       if let len = mediaLen?.intValue, len > 0 {
         self.durationMs = Int64(len)
+      }
+      if !self.vlcAppliedInitialSeek && self.vlcPendingStartMs > 0 {
+        let curVal = Int64(player.time.intValue)
+        if curVal >= self.vlcPendingStartMs - 1_500 {
+          self.vlcAppliedInitialSeek = true
+          self.vlcPendingStartMs = 0
+        } else if player.isSeekable {
+          self.vlcAppliedInitialSeek = true
+          let pending = self.vlcPendingStartMs
+          self.vlcPendingStartMs = 0
+          if self.durationMs <= 0 || self.durationMs > pending + 15_000 {
+            if let st = VLCTime(number: NSNumber(value: pending)) {
+              player.time = st
+            }
+          }
+        }
       }
       let sz = player.videoSize
       if sz.width > 0 && sz.height > 0 && sz != self.videoSize {
@@ -2729,7 +3005,7 @@ extension IosPlayerKernel: VLCMediaPlayerDelegate {
           self.videoView.naturalVideoSize = sz
         }
       }
-      if self.state == "buffering" && player.isPlaying && !self.isSeeking {
+      if self.state == "buffering" && player.isPlaying && !self.isSeeking && !self.vlcAwaitingFrameAfterSeek {
         self.updateState("playing")
       }
       self.updateCurrentSidecarCue()

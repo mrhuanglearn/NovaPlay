@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,9 +17,13 @@ import 'package:uzv_reimpl/core/node_bridge.dart';
 import 'package:uzv_reimpl/features/catpaw/catpaw_client.dart';
 import 'package:uzv_reimpl/features/catpaw/catpaw_recovery.dart';
 import 'package:uzv_reimpl/features/catpaw/dart_callback_server.dart';
+import 'package:uzv_reimpl/features/catpaw/site_auth.dart';
 import 'package:uzv_reimpl/features/catpaw/spider_api.dart';
+import 'package:uzv_reimpl/features/fonts/font_library.dart';
+import 'package:uzv_reimpl/features/subscription/profile_service.dart';
 import 'package:uzv_reimpl/features/subscription/subscription.dart';
 import 'package:uzv_reimpl/l10n/l10n.dart';
+import 'package:uzv_reimpl/main.dart';
 import 'package:uzv_reimpl/models/vod.dart';
 import 'package:uzv_reimpl/ui/category_filters.dart';
 import 'package:uzv_reimpl/ui/home_screen.dart';
@@ -42,6 +47,7 @@ class _MemorySubscriptionInstaller extends SubscriptionInstaller {
   final Map<String, String> _remoteScripts;
   final Future<void>? installGate;
   final Map<String, InstalledScript> _installed = {};
+  int remoteMd5Calls = 0;
 
   static String md5Of(String s) => md5.convert(utf8.encode(s)).toString();
 
@@ -50,8 +56,10 @@ class _MemorySubscriptionInstaller extends SubscriptionInstaller {
 
   @override
   Future<String?> remoteMd5(Subscription sub) async {
+    remoteMd5Calls++;
     final body = sub.indexJsUrl == null ? null : _remoteScripts[sub.indexJsUrl!];
-    return body == null ? null : md5Of(body);
+    if (body == null) throw DioException(requestOptions: RequestOptions(path: sub.indexJsUrl ?? ''));
+    return md5Of(body);
   }
 
   @override
@@ -64,6 +72,16 @@ class _MemorySubscriptionInstaller extends SubscriptionInstaller {
     _installed[sub.key] = res;
     return res;
   }
+
+  @override
+  Future<bool> refreshConfig(
+    Subscription sub, {
+    String? knownConfigMd5,
+    bool skipConfigMd5Fetch = false,
+    Future<bool> Function()? confirmConfigMismatch,
+    CancelToken? cancelToken,
+  }) async =>
+      false;
 
   @override
   Future<void> discard(Subscription sub) async {
@@ -589,7 +607,8 @@ void main() {
       expect(activeRuntimeKey, added.key);
     });
 
-    testWidgets('HomeScreen error retry triggers retryPendingSubscriptionAutoUpdates after startup failure',
+    testWidgets(
+        'HomeScreen shows fallback toast on startup autoUpdate failure, recovers on error Retry, and filter taps never check subscriptions',
         (tester) async {
       const subUrl = 'http://127.0.0.1:3006/auto/index.js.md5';
       const scriptV1 = 'module.exports = { v: 1 };';
@@ -602,32 +621,43 @@ void main() {
       final service = SubscriptionService(repository: repo, installer: installer);
       final sub = await service.addNetwork(url: subUrl, name: 'AutoSub', autoUpdate: true);
 
-      // Simulate offline/unreachable subscription host at app start, while old V1 home feed fails to load.
+      // Simulate offline/unreachable subscription host at cold start, while cached V1 home feed fails to load.
       remoteScripts.remove(subUrl);
+      final bridge = _NoopNodeBridge();
       final container = ProviderContainer(overrides: [
         settingsStoreProvider.overrideWithValue(_MemoryStore('settings.json', <String, dynamic>{
           'activeSubscription': sub.key,
         })),
+        subscriptionProfileServiceProvider.overrideWithValue(_NoopProfileService()),
+        siteAuthRepositoryProvider.overrideWithValue(_EmptySiteAuthRepo()),
         initialAppPreferencesProvider.overrideWithValue(const AppPreferences()),
         subscriptionRepositoryProvider.overrideWithValue(repo),
         subscriptionInstallerProvider.overrideWithValue(installer),
         subscriptionServiceProvider.overrideWithValue(service),
-        nodeBridgeProvider.overrideWithValue(_NoopNodeBridge()),
-        catpawRuntimeProvider.overrideWith((ref) async {
-          final subs = await ref.watch(subscriptionsProvider.future);
-          return SpiderRuntime(
-            subscription: subs.first,
-            api: SpiderApi(9321, baseUrl: 'http://127.0.0.1:9321'),
-            sites: const [site],
-          );
-        }),
+        nodeBridgeProvider.overrideWithValue(bridge),
+        catpawClientProvider.overrideWithValue(_FakeCatpawClient(bridge)),
+        dartCallbackServerProvider.overrideWithValue(_NoopCallbackServer()),
+        spiderApiFactoryProvider.overrideWithValue(
+          (port, {baseUrl, required receiveTimeout, onConnectionErrorRecover}) => _FixedSitesSpiderApi(port, [site]),
+        ),
         videoFeedProvider.overrideWith((ref) async {
           await ref.watch(catpawRuntimeProvider.future);
           final installed = await installer.installedScript(sub);
           if (installed?.md5 != _MemorySubscriptionInstaller.md5Of(scriptV2)) {
             throw StateError('stale V1 script cannot load site');
           }
-          return const HomeData(categories: [VodCategory(id: 'movie', name: '电影')], featured: []);
+          return const HomeData(
+            categories: [
+              VodCategory(
+                id: 'movie',
+                name: '电影',
+                filters: [
+                  VodFilter(key: 'genre', name: '类型', init: '', values: [MapEntry('动作', 'action')]),
+                ],
+              ),
+            ],
+            featured: [],
+          );
         }),
         videoCategoryFeedProvider.overrideWithValue(
           (q) async => PagedVods(items: const [VodItem(id: 'ok1', name: '恢复后影片')], page: q.page, pageCount: 1),
@@ -635,10 +665,7 @@ void main() {
       ]);
       addTearDown(container.dispose);
 
-      // Startup auto-update fails while offline -> must record pending retry without locking out a retry <15s later.
-      await runStartupSubscriptionAutoUpdate(container);
-      expect((await repo.all()).single.installedMd5, _MemorySubscriptionInstaller.md5Of(scriptV1));
-
+      installer.remoteMd5Calls = 0;
       await tester.pumpWidget(UncontrolledProviderScope(
         container: container,
         child: MaterialApp(
@@ -651,16 +678,369 @@ void main() {
         ),
       ));
       await tester.pumpAndSettle();
+
+      // Cold start attempted 1 + 1 retry = 2 remote checks, booted cached V1, and showed fallback toast!
+      expect(installer.remoteMd5Calls, 2);
+      expect((await repo.all()).single.installedMd5, _MemorySubscriptionInstaller.md5Of(scriptV1));
+      expect(find.text('「AutoSub」自动更新失败，已加载本地缓存'), findsOneWidget);
       expect(find.text('加载失败'), findsOneWidget);
       expect(find.text('重新加载'), findsOneWidget);
 
-      // Network recovers and hosts V2; tapping 重新加载 on HomeScreen retries pending auto-update and recovers!
+      // Network recovers and hosts V2; tapping 重新加载 on HomeScreen error view retries and recovers!
       remoteScripts[subUrl] = scriptV2;
       await tester.tap(find.text('重新加载'));
       await tester.pumpAndSettle();
 
       expect((await repo.all()).single.installedMd5, _MemorySubscriptionInstaller.md5Of(scriptV2));
       expect(find.text('恢复后影片'), findsOneWidget);
+      expect(allowStartupAutoUpdateRetryOnManualRetry(container), isFalse,
+          reason: 'successful retry clears coldStartFailedSubKeys');
+
+      // Tapping a category filter chip MUST NOT trigger any subscription auto-update HTTP check!
+      installer.remoteMd5Calls = 0;
+      await tester.tap(find.text('动作'));
+      await tester.pumpAndSettle();
+      expect(installer.remoteMd5Calls, 0);
+    });
+
+    testWidgets('UzvApp resume from background >= 60s never triggers subscription auto-update', (tester) async {
+      const subUrl = 'http://127.0.0.1:3006/resume/index.js.md5';
+      const scriptV1 = 'module.exports = { v: 1 };';
+      const scriptV2 = 'module.exports = { v: 2 };';
+
+      final remoteScripts = <String, String>{subUrl: scriptV1};
+      final repo = SubscriptionRepository(store: _MemoryStore('subscriptions.json'));
+      final installer = _MemorySubscriptionInstaller(remoteScripts);
+      final service = SubscriptionService(repository: repo, installer: installer);
+      final sub = await service.addNetwork(url: subUrl, name: 'ResumeSub', autoUpdate: true);
+
+      final bridge = _NoopNodeBridge();
+      final container = ProviderContainer(overrides: [
+        settingsStoreProvider.overrideWithValue(_MemoryStore('settings.json', <String, dynamic>{
+          'activeSubscription': sub.key,
+        })),
+        subscriptionProfileServiceProvider.overrideWithValue(_NoopProfileService()),
+        siteAuthRepositoryProvider.overrideWithValue(_EmptySiteAuthRepo()),
+        initialAppPreferencesProvider.overrideWithValue(const AppPreferences()),
+        initialFontSettingsProvider.overrideWithValue(const FontSettings()),
+        subscriptionRepositoryProvider.overrideWithValue(repo),
+        subscriptionInstallerProvider.overrideWithValue(installer),
+        subscriptionServiceProvider.overrideWithValue(service),
+        nodeBridgeProvider.overrideWithValue(bridge),
+        catpawClientProvider.overrideWithValue(_FakeCatpawClient(bridge)),
+        dartCallbackServerProvider.overrideWithValue(_NoopCallbackServer()),
+        spiderApiFactoryProvider.overrideWithValue(
+          (port, {baseUrl, required receiveTimeout, onConnectionErrorRecover}) => _FixedSitesSpiderApi(port, const []),
+        ),
+      ]);
+      addTearDown(container.dispose);
+
+      await tester.pumpWidget(UncontrolledProviderScope(container: container, child: const UzvApp()));
+      await tester.pumpAndSettle();
+
+      installer.remoteMd5Calls = 0;
+      remoteScripts[subUrl] = scriptV2;
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump(const Duration(seconds: 65));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(installer.remoteMd5Calls, 0, reason: 'warm resume must never check remote subscription updates');
+      expect((await repo.all()).single.installedMd5, _MemorySubscriptionInstaller.md5Of(scriptV1));
+    });
+
+    testWidgets(
+        'manual _refreshAll, _activate, and AddSubscriptionScreen each rebuild catpawRuntimeProvider at most once',
+        (tester) async {
+      const url1 = 'http://127.0.0.1:3006/s1/index.js.md5';
+      const url2 = 'http://127.0.0.1:3006/s2/index.js.md5';
+      const url3 = 'http://127.0.0.1:3006/s3/index.js.md5';
+      const url4 = 'http://127.0.0.1:3006/s4/index.js.md5';
+      const v1 = 'module.exports = { v: 1 };';
+      const v2 = 'module.exports = { v: 2 };';
+
+      final remoteScripts = <String, String>{url1: v1, url2: v1, url3: v1, url4: v1};
+      final repo = SubscriptionRepository(store: _MemoryStore('subscriptions.json'));
+      final installer = _MemorySubscriptionInstaller(remoteScripts);
+      final service = SubscriptionService(repository: repo, installer: installer);
+      final sub1 = await service.addNetwork(url: url1, name: 'SubOne', autoUpdate: true);
+      final sub2 = await service.addNetwork(url: url2, name: 'SubTwo', autoUpdate: true);
+      await service.addNetwork(url: url3, name: 'SubThree', autoUpdate: true);
+
+      var startWorkerCalls = 0;
+      var runtimeBuilds = 0;
+      var subscriptionsLoads = 0;
+      final bridge = _NoopNodeBridge();
+      final container = ProviderContainer(overrides: [
+        settingsStoreProvider.overrideWithValue(_AsyncWriteMemoryStore('settings.json', <String, dynamic>{
+          'activeSubscription': sub1.key,
+        })),
+        subscriptionProfileServiceProvider.overrideWithValue(_NoopProfileService()),
+        siteAuthRepositoryProvider.overrideWithValue(_EmptySiteAuthRepo()),
+        initialAppPreferencesProvider.overrideWithValue(const AppPreferences()),
+        subscriptionRepositoryProvider.overrideWithValue(repo),
+        subscriptionInstallerProvider.overrideWithValue(installer),
+        subscriptionServiceProvider.overrideWithValue(service),
+        nodeBridgeProvider.overrideWithValue(bridge),
+        catpawClientProvider.overrideWithValue(_FakeCatpawClient(bridge, onStartWorker: () => startWorkerCalls++)),
+        dartCallbackServerProvider.overrideWithValue(_NoopCallbackServer()),
+        spiderApiFactoryProvider.overrideWithValue(
+          (port, {baseUrl, required receiveTimeout, onConnectionErrorRecover}) => _FixedSitesSpiderApi(port, const []),
+        ),
+      ]);
+      addTearDown(container.dispose);
+
+      // Keep active listeners just like HomeScreen + SubscriptionsScreen inside UzvApp's IndexedStack shell.
+      final rtSub = container.listen<AsyncValue<SpiderRuntime?>>(
+        catpawRuntimeProvider,
+        (_, next) {
+          if (next.isLoading) runtimeBuilds++;
+        },
+        fireImmediately: true,
+      );
+      addTearDown(rtSub.close);
+      final subsSub = container.listen<AsyncValue<List<Subscription>>>(
+        subscriptionsProvider,
+        (_, next) {
+          if (next.isLoading) subscriptionsLoads++;
+        },
+        fireImmediately: true,
+      );
+      addTearDown(subsSub.close);
+
+      // Initial cold start boots sub1 once.
+      await container.read(catpawRuntimeProvider.future);
+      expect(startWorkerCalls, 1);
+
+      final router = GoRouter(
+        initialLocation: '/subscriptions',
+        routes: [
+          GoRoute(path: '/subscriptions', builder: (_, __) => const SubscriptionsScreen()),
+          GoRoute(path: '/subscriptions/add', builder: (_, __) => const AddSubscriptionScreen()),
+        ],
+      );
+      addTearDown(router.dispose);
+
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp.router(
+          locale: const Locale('zh'),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          theme: buildAppTheme(Brightness.dark),
+          scaffoldMessengerKey: rootMessengerKey,
+          routerConfig: router,
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      // 1. Manual Refresh-All when both active sub1 and inactive sub2 have new scripts ->
+      //    subscriptionsProvider invalidates ONCE after Future.wait and worker restarts ONCE!
+      remoteScripts[url1] = v2;
+      remoteScripts[url2] = v2;
+      startWorkerCalls = 0;
+      runtimeBuilds = 0;
+      subscriptionsLoads = 0;
+      await tester.tap(find.byIcon(Icons.sync).first);
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 5));
+      }
+      await tester.pumpAndSettle();
+      await container.read(catpawRuntimeProvider.future);
+      expect(subscriptionsLoads, 1, reason: 'manual refreshAll must invalidate subscriptionsProvider once, not N times');
+      expect(startWorkerCalls, 1, reason: 'manual refreshAll must restart active worker at most once');
+      expect(runtimeBuilds, 1, reason: 'manual refreshAll must enter AsyncLoading at most once');
+
+      // 2. Manual Activate on SubTwo -> worker starts ONCE (no double rebuild from select + invalidate)!
+      rootMessengerKey.currentState?.clearSnackBars();
+      await tester.pumpAndSettle();
+      startWorkerCalls = 0;
+      runtimeBuilds = 0;
+      await tester.tap(find.text('激活').first);
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 5));
+      }
+      await tester.pumpAndSettle();
+      final rt2 = await container.read(catpawRuntimeProvider.future);
+      expect(rt2?.subscription.key, sub2.key);
+      expect(startWorkerCalls, 1, reason: 'switching active subscription must start new worker exactly once');
+      expect(runtimeBuilds, 1, reason: 'switching active subscription must enter AsyncLoading exactly once');
+
+      // 3. Manual AddSubscriptionScreen -> switches to newly added SubFour and starts worker ONCE!
+      rootMessengerKey.currentState?.clearSnackBars();
+      await tester.pumpAndSettle();
+      startWorkerCalls = 0;
+      runtimeBuilds = 0;
+      await tester.tap(find.byIcon(Icons.add));
+      await tester.pumpAndSettle();
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(0), url4);
+      await tester.enterText(fields.at(1), 'SubFour');
+      final installBtn = find.text('安装不受信任的订阅');
+      await tester.ensureVisible(installBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(installBtn);
+      // Pump 5ms frames while settings.json write (20ms) is in flight to catch intermediate duplicate rebuilds!
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 5));
+      }
+      // Advance past showSuccessHud's 1300ms auto-dismiss timer.
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      final rt4 = await container.read(catpawRuntimeProvider.future);
+      expect(rt4?.subscription.name, 'SubFour');
+      expect(startWorkerCalls, 1, reason: 'adding a subscription must start its worker exactly once');
+      expect(runtimeBuilds, 1, reason: 'adding a subscription must enter AsyncLoading exactly once');
+    });
+
+    testWidgets(
+        'cold start with empty subscriptions does not run cold-start auto-update when first subscription is added manually, and manual refresh clears failed cold-start state',
+        (tester) async {
+      const urlFirst = 'http://127.0.0.1:3006/empty_start/index.js.md5';
+      const v1 = 'module.exports = { v: 1 };';
+
+      final remoteScripts = <String, String>{urlFirst: v1};
+      final repo = SubscriptionRepository(store: _MemoryStore('subscriptions.json'));
+      final installer = _MemorySubscriptionInstaller(remoteScripts);
+      final service = SubscriptionService(repository: repo, installer: installer);
+      final bridge = _NoopNodeBridge();
+
+      final container = ProviderContainer(overrides: [
+        settingsStoreProvider.overrideWithValue(_MemoryStore('settings.json')),
+        subscriptionProfileServiceProvider.overrideWithValue(_NoopProfileService()),
+        siteAuthRepositoryProvider.overrideWithValue(_EmptySiteAuthRepo()),
+        initialAppPreferencesProvider.overrideWithValue(const AppPreferences()),
+        subscriptionRepositoryProvider.overrideWithValue(repo),
+        subscriptionInstallerProvider.overrideWithValue(installer),
+        subscriptionServiceProvider.overrideWithValue(service),
+        nodeBridgeProvider.overrideWithValue(bridge),
+        catpawClientProvider.overrideWithValue(_FakeCatpawClient(bridge)),
+        dartCallbackServerProvider.overrideWithValue(_NoopCallbackServer()),
+        spiderApiFactoryProvider.overrideWithValue(
+          (port, {baseUrl, required receiveTimeout, onConnectionErrorRecover}) => _FixedSitesSpiderApi(port, const []),
+        ),
+      ]);
+      addTearDown(container.dispose);
+
+      // Cold start with zero subscriptions -> runtime resolves to null.
+      expect(await container.read(catpawRuntimeProvider.future), isNull);
+
+      final router = GoRouter(
+        initialLocation: '/subscriptions',
+        routes: [
+          GoRoute(path: '/subscriptions', builder: (_, __) => const SubscriptionsScreen()),
+          GoRoute(path: '/subscriptions/add', builder: (_, __) => const AddSubscriptionScreen()),
+        ],
+      );
+      addTearDown(router.dispose);
+
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp.router(
+          locale: const Locale('zh'),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          theme: buildAppTheme(Brightness.dark),
+          scaffoldMessengerKey: rootMessengerKey,
+          routerConfig: router,
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byIcon(Icons.add));
+      await tester.pumpAndSettle();
+
+      installer.remoteMd5Calls = 0;
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(0), urlFirst);
+      await tester.enterText(fields.at(1), 'FirstManual');
+      // Enable 自动更新 on the newly added subscription!
+      await tester.tap(find.byType(Switch).first);
+      await tester.pump();
+      final installBtn = find.text('安装不受信任的订阅');
+      await tester.ensureVisible(installBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(installBtn);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+
+      await container.read(catpawRuntimeProvider.future);
+      // addNetwork installed via install() directly; catpawRuntimeProvider must NOT run startup probeRemoteMd5s!
+      expect(installer.remoteMd5Calls, 0, reason: 'first manual add after empty cold start must not run startup sync');
     });
   });
+}
+
+class _NoopCallbackServer extends DartCallbackServer {
+  @override
+  Future<int> ensureRunning({int? preferredPort}) async => 19321;
+}
+
+class _NoopProfileService extends SubscriptionProfileService {
+  _NoopProfileService() : super(_MemoryStore('profiles.json', <String, dynamic>{}));
+
+  @override
+  Future<String?> prepareProfilePath(String subKey) async => null;
+}
+
+class _EmptySiteAuthRepo extends SiteAuthRepository {
+  _EmptySiteAuthRepo() : super(store: _MemoryStore('site_auth.json', <String, dynamic>{}));
+}
+
+class _FixedSitesSpiderApi extends SpiderApi {
+  _FixedSitesSpiderApi(super.port, this._sites);
+  final List<SpiderSite> _sites;
+
+  @override
+  Future<List<SpiderSite>> sites() async => _sites;
+}
+
+class _AsyncWriteMemoryStore extends _MemoryStore {
+  _AsyncWriteMemoryStore(super.name, [super.initial]);
+
+  @override
+  Future<T> update<T>(T fallback, FutureOr<T> Function(T current) transform) async {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    return super.update(fallback, transform);
+  }
+}
+
+class _FakeCatpawClient extends CatpawClient {
+  _FakeCatpawClient(super.bridge, {this.onStartWorker});
+  final void Function()? onStartWorker;
+
+  @override
+  bool get attached => true;
+
+  @override
+  Future<void> attach() async {}
+
+  @override
+  Future<void> setDartPort(int port, {String? token}) async {}
+
+  @override
+  Future<void> setSiteAuth(Map<String, Map<String, Object?>> sites, {bool replace = false}) async {}
+
+  @override
+  Future<void> stop(String name) async {}
+
+  @override
+  Future<void> uninstall(String name) async {}
+
+  @override
+  Future<int> startAndWait({
+    required String name,
+    required String scriptPath,
+    String? configPath,
+    int? port,
+    bool force = false,
+    bool enableLog = false,
+    bool enableNetLog = false,
+    Map<String, String>? env,
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    onStartWorker?.call();
+    return 2333;
+  }
 }

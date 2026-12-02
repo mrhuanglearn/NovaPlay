@@ -158,4 +158,41 @@ class NativePlayerLaunchTest {
         assertTrue(resolveEpisodeResetLandscape(null))
         assertTrue(resolveEpisodeResetLandscape(0 to 1920))
     }
+
+    @Test
+    fun headTailAutoSkipAndSliderSeekGuardsRespectShortEpisodesAndUnknownDuration() {
+        // 1. Slider seek returns null when duration <= 0 or live so dragging never seeks to 0ms.
+        assertNull(PlayerController.resolveSliderSeekTargetMs(durationMs = 0L, fraction = 0.6f, isLive = false))
+        assertNull(PlayerController.resolveSliderSeekTargetMs(durationMs = -1L, fraction = 0.5f, isLive = false))
+        assertNull(PlayerController.resolveSliderSeekTargetMs(durationMs = 120_000L, fraction = 0.5f, isLive = true))
+        assertEquals(60_000L, PlayerController.resolveSliderSeekTargetMs(durationMs = 120_000L, fraction = 0.5f, isLive = false))
+
+        // 2. Auto-skipped intro on a 90s short drama (intro = 30s) must NOT revert to 0ms, while a 25s trailer with 90s intro DOES revert.
+        assertFalse(PlayerController.shouldRevertAutoSkippedIntro(introEndMs = 30_000L, durationMs = 90_000L))
+        assertTrue(PlayerController.shouldRevertAutoSkippedIntro(introEndMs = 90_000L, durationMs = 25_000L))
+        assertTrue(PlayerController.shouldRevertAutoSkippedIntro(introEndMs = 80_000L, durationMs = 90_000L))
+
+        // 3. Auto-outro triggers on 90s short dramas (intro = 15s, outro = 15s -> 75s) while rejecting <30s clips or >dur/3 outros.
+        assertEquals(
+            75_000L,
+            PlayerController.resolveAutoOutroTriggerMs(introEndMs = 15_000L, outroBeforeEndMs = 15_000L, durationMs = 90_000L),
+        )
+        assertNull(
+            PlayerController.resolveAutoOutroTriggerMs(introEndMs = 0L, outroBeforeEndMs = 15_000L, durationMs = 20_000L),
+        )
+        assertNull(
+            PlayerController.resolveAutoOutroTriggerMs(introEndMs = 0L, outroBeforeEndMs = 60_000L, durationMs = 120_000L),
+        )
+
+        // 4. Runtime-marked head/tail sections round-trip cleanly for kernel/hwDecode Activity restarts.
+        val encoded = PlayerController.encodeHeadTail(
+            introEndMs = 90_000L,
+            outroBeforeEndMs = 120_000L,
+            ranges = listOf(300_000L to 330_000L),
+        )
+        val decoded = PlayerController.parseHeadTail(encoded)
+        assertEquals(90_000L, decoded.introEndMs)
+        assertEquals(120_000L, decoded.outroBeforeEndMs)
+        assertEquals(listOf(300_000L to 330_000L), decoded.ranges)
+    }
 }

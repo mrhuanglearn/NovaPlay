@@ -45,9 +45,6 @@ Future<void> main() async {
   ]);
   runApp(UncontrolledProviderScope(container: container, child: const UzvApp()));
   unawaited(_startupWebDavSync(container));
-  if (!container.read(iosStartupGateEnabledProvider)) {
-    unawaited(runStartupSubscriptionAutoUpdate(container));
-  }
 }
 
 /// 启用同步 (WebDAV settings): sync the chosen data once per app start. Failures are shown, never thrown.
@@ -78,8 +75,6 @@ class UzvApp extends ConsumerStatefulWidget {
 }
 
 class _UzvAppState extends ConsumerState<UzvApp> with WidgetsBindingObserver {
-  DateTime? _backgroundedAt;
-
   @override
   void initState() {
     super.initState();
@@ -94,21 +89,9 @@ class _UzvAppState extends ConsumerState<UzvApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
-      if (ref.read(activePlayerSessionProvider) == null) {
-        _backgroundedAt ??= DateTime.now();
-      }
-    } else if (state == AppLifecycleState.resumed) {
-      final bgAt = _backgroundedAt;
-      _backgroundedAt = null;
+    if (state == AppLifecycleState.resumed) {
+      // Only supervise/recover a dead local worker on existing cached script; subscription auto-update is cold-start only.
       unawaited(ref.read(catpawSupervisorProvider).onAppResumed());
-      final container = ProviderScope.containerOf(context, listen: false);
-      unawaited(retryPendingSubscriptionAutoUpdates(container));
-      if (bgAt != null &&
-          DateTime.now().difference(bgAt) >= const Duration(seconds: 60) &&
-          ref.read(activePlayerSessionProvider) == null) {
-        unawaited(runStartupSubscriptionAutoUpdate(container));
-      }
     }
   }
 
@@ -116,8 +99,6 @@ class _UzvAppState extends ConsumerState<UzvApp> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final prefs = ref.watch(appPreferencesProvider);
     final fontFamily = ref.watch(fontSettingsProvider).fontFamily;
-    final gateEnabled = ref.watch(iosStartupGateEnabledProvider);
-    final gate = gateEnabled ? ref.watch(iosStartupSubscriptionGateProvider) : const AsyncData<void>(null);
     return MaterialApp.router(
       onGenerateTitle: (c) => c.l10n.appName,
       debugShowCheckedModeBanner: false,
@@ -138,9 +119,7 @@ class _UzvAppState extends ConsumerState<UzvApp> with WidgetsBindingObserver {
       themeMode: prefs.themeMode,
       // 主题设置 → 字体大小 scales all text on top of the system font size, as the original does.
       builder: (context, child) {
-        final content = gate.isLoading
-            ? const Scaffold(body: Center(child: CircularProgressIndicator()))
-            : child!;
+        final content = child!;
         if (prefs.textScale == 1.0) return content;
         final mq = MediaQuery.of(context);
         return MediaQuery(

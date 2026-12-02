@@ -453,7 +453,14 @@ class PlayerControlsView(
             }
             seek = SliderView(context, Color.WHITE, 0x38FFFFFF) { f, done ->
                 val dur = kernel.durationMs
-                val targetMs = (dur * f).toLong()
+                val targetMs = PlayerController.resolveSliderSeekTargetMs(dur, f, controller.isLive)
+                if (targetMs == null) {
+                    if (done) {
+                        hideSeekHint()
+                        touch()
+                    }
+                    return@SliderView
+                }
                 positionView?.text = PlayerUiText.clock(targetMs)
                 rightTimeView?.text = PlayerUiText.rightTime(targetMs, dur, controller.playbackConfig.isShowAllDuration)
                 if (done) {
@@ -835,6 +842,7 @@ class PlayerControlsView(
             b.findViewWithTag<TextView>("label").text = if (mark == false) PlayerUiText.t("记片尾", "Mark outro") else PlayerUiText.t("记片头", "Mark intro")
         }
         seek?.let { s ->
+            s.isEnabled = !live && dur > 0
             if (!s.dragging) {
                 s.fraction = if (dur > 0) pos.toFloat() / dur else 0f
                 positionView?.text = PlayerUiText.clock(pos)

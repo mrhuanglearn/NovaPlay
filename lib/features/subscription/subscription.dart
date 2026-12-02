@@ -552,6 +552,11 @@ class SubscriptionInstaller {
     }
 
     return _withCommitLock(sub.key, () async {
+      if (cancelToken?.isCancelled == true) {
+        await _deleteQuietly(tmpScriptFile);
+        await _deleteQuietly(tmpConfigFile);
+        throw DioException.requestCancelled(requestOptions: RequestOptions(path: url), reason: 'cancelled');
+      }
       await tmpScriptFile.rename(scriptFile.path);
       String? configPath;
       if (stagedConfigPath != null) {
@@ -703,6 +708,10 @@ class SubscriptionInstaller {
       }
       final nextBytes = await tmpConfigFile.readAsBytes();
       return await _withCommitLock(sub.key, () async {
+        if (cancelToken?.isCancelled == true) {
+          await _deleteQuietly(tmpConfigFile);
+          return false;
+        }
         if (await configFile.exists()) {
           final prevBytes = await configFile.readAsBytes();
           if (md5.convert(prevBytes) == md5.convert(nextBytes)) {

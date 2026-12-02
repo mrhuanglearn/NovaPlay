@@ -2118,4 +2118,17 @@ class AppLocalizationsEn extends AppLocalizations {
   String searchSiteTab(String site, int count) {
     return '$site ($count)';
   }
+
+  @override
+  String subscriptionAutoUpdateFallback(String name) {
+    return 'Auto-update failed for \"$name\"; loaded cached source';
+  }
+
+  @override
+  String get subscriptionSyncing => 'Syncing subscription…';
+
+  @override
+  String subscriptionSyncingProgress(int percent) {
+    return 'Syncing subscription $percent%';
+  }
 }

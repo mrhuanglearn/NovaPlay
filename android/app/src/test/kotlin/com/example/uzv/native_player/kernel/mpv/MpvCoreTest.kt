@@ -705,4 +705,45 @@ class MpvCoreTest {
         assertEquals(listOf("wakeup"), api.calls)
         assertTrue(core.handle != 0L)
     }
+
+    @Test
+    fun durationIsRefreshedOnFileLoadedAcrossSameLengthEpisodes() {
+        started()
+        api.numbers["duration"] = 1400.0
+        playing()
+        assertEquals(1400.0, core.durationSec, 0.0)
+
+        // Switch to Episode 2 with identical duration where mpv does not emit a new OBS_DURATION property event.
+        load(url = "http://v/2.m3u8", startMs = 90_000)
+        assertEquals(0.0, core.durationSec, 0.0)
+        api.numbers["time-pos"] = 90.0
+        api.event(MpvEvent.START_FILE)
+        api.event(MpvEvent.FILE_LOADED)
+        pumpAll()
+        assertEquals(1400.0, core.durationSec, 0.0)
+    }
+
+    @Test
+    fun loadWithStartMsFallsBackToPostLoadSeekWhenStreamOpensAtZero() {
+        started()
+        api.numbers["duration"] = 1400.0
+        api.numbers["time-pos"] = 0.0
+        load(url = "http://v/2.m3u8", startMs = 90_000)
+        api.calls.clear()
+        api.event(MpvEvent.START_FILE)
+        api.event(MpvEvent.FILE_LOADED)
+        pumpAll()
+        assertTrue(api.calls.toString(), api.calls.contains("cmd:seek|90.000|absolute"))
+
+        // Manual seek before FILE_LOADED cancels the initial startMs fallback so user seek wins.
+        api.calls.clear()
+        api.numbers["time-pos"] = 0.0
+        load(url = "http://v/3.m3u8", startMs = 90_000)
+        core.seekTo(300_000)
+        api.calls.clear()
+        api.event(MpvEvent.START_FILE)
+        api.event(MpvEvent.FILE_LOADED)
+        pumpAll()
+        assertFalse(api.calls.toString(), api.calls.contains("cmd:seek|90.000|absolute"))
+    }
 }

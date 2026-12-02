@@ -47,8 +47,9 @@ final class IosPlayerController: IosPlayerKernelDelegate {
   private(set) var isClosed: Bool = false
 
   private static let maxHeadTailMs: Int64 = 600_000
-  private static let minAutoOutroDurationMs: Int64 = 180_000
-  private static let minMainContentMs: Int64 = 90_000
+  private static let minAutoOutroDurationMs: Int64 = 30_000
+  private static let minMainContentMs: Int64 = 15_000
+  private static let minIntroRemainingMs: Int64 = 15_000
 
   private var introEndMs: Int64 = 0
   private var outroBeforeEndMs: Int64 = 0
@@ -171,6 +172,9 @@ final class IosPlayerController: IosPlayerKernelDelegate {
     if resolvingSource {
       updateNowPlayingInfo()
       return
+    }
+    if state == "playing" {
+      reconcileAutoSkippedIntroIfNeeded()
     }
     let hb = Heartbeat(
       sessionId: request.sessionId,
@@ -447,6 +451,7 @@ final class IosPlayerController: IosPlayerKernelDelegate {
   func seekTo(_ ms: Int64) {
     let dur = kernel.durationMs
     let target = dur > 0 ? min(max(0, ms), dur) : max(0, ms)
+    autoSkippedIntroThisEpisode = false
     outroHitTicks = 0
     if dur > 0 && outroBeforeEndMs > 0 && target >= dur - outroBeforeEndMs {
       outroDone = true
@@ -816,6 +821,16 @@ final class IosPlayerController: IosPlayerKernelDelegate {
     _ = nextEpisode()
   }
 
+  private func reconcileAutoSkippedIntroIfNeeded() {
+    guard autoSkippedIntroThisEpisode else { return }
+    let dur = kernel.durationMs
+    guard dur > 0 else { return }
+    autoSkippedIntroThisEpisode = false
+    if dur <= introEndMs + Self.minIntroRemainingMs {
+      kernel.seekTo(0)
+    }
+  }
+
   // MARK: - Kernel Delegate
 
   func kernelDidChangeState(_ nextState: String) {
@@ -824,13 +839,7 @@ final class IosPlayerController: IosPlayerKernelDelegate {
     if nextState == "playing" {
       failed = false
       errorMessage = nil
-      if autoSkippedIntroThisEpisode {
-        let dur = kernel.durationMs
-        if dur > 0 {
-          autoSkippedIntroThisEpisode = false
-          if dur < introEndMs + 60_000 { kernel.seekTo(0) }
-        }
-      }
+      reconcileAutoSkippedIntroIfNeeded()
     }
     danmakuView.paused = (nextState != "playing")
     NativePlayerHost.shared.syncIdleTimer()
@@ -854,6 +863,9 @@ final class IosPlayerController: IosPlayerKernelDelegate {
   }
 
   func kernelDidUpdateMetrics() {
+    if !resolvingSource && state == "playing" {
+      reconcileAutoSkippedIntroIfNeeded()
+    }
     let kSize = effectiveDisplayVideoSize
     if kSize.width > 0 && kSize.height > 0 && kernel.videoView.naturalVideoSize != kSize {
       kernel.videoView.naturalVideoSize = kSize

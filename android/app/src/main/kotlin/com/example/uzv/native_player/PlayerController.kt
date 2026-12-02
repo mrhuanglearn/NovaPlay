@@ -70,6 +70,7 @@ class PlayerController(
         override fun run() {
             if (closed) return
             if (!resolvingSource) {
+                if (state == "playing") reconcileAutoSkippedIntroIfNeeded()
                 api.onHeartbeat(Heartbeat(request.sessionId, kernel.positionMs / 1000.0, kernel.durationMs / 1000.0)) {}
                 maybeSkipOutro()
             }
@@ -225,6 +226,7 @@ class PlayerController(
         startLineIndex = line.toLong(),
         startEpisodeIndex = episode.toLong(),
         startQualityIndex = quality.toLong(),
+        headTailSectionsJson = encodeHeadTail(introEndMs, outroBeforeEndMs, skipRanges),
         initialSource = null,
     )
 
@@ -519,6 +521,7 @@ class PlayerController(
     fun seekTo(ms: Long) {
         val dur = kernel.durationMs
         val target = if (dur > 0) ms.coerceIn(0, dur) else ms.coerceAtLeast(0)
+        autoSkippedIntroThisEpisode = false
         outroHitTicks = 0
         if (dur > 0 && outroBeforeEndMs > 0 && target >= dur - outroBeforeEndMs) {
             outroDone = true
@@ -602,6 +605,14 @@ class PlayerController(
         api.onPreferenceReported(PreferenceReport(request.sessionId, playback, danmaku)) {}
     }
 
+    private fun reconcileAutoSkippedIntroIfNeeded() {
+        if (!autoSkippedIntroThisEpisode) return
+        val dur = kernel.durationMs
+        if (dur <= 0L) return
+        autoSkippedIntroThisEpisode = false
+        if (shouldRevertAutoSkippedIntro(introEndMs, dur)) kernel.seekTo(0)
+    }
+
     // -- kernel events --------------------------------------------------------------------------
     override fun onState(state: String) {
         main.post {
@@ -610,13 +621,7 @@ class PlayerController(
             if (state == "playing") {
                 failed = false
                 dismissError()
-                if (autoSkippedIntroThisEpisode) {
-                    val dur = kernel.durationMs
-                    if (dur > 0) {
-                        autoSkippedIntroThisEpisode = false
-                        if (dur < introEndMs + 60_000L) kernel.seekTo(0)
-                    }
-                }
+                reconcileAutoSkippedIntroIfNeeded()
             }
             danmakuView.paused = state != "playing"
             uiListener?.onChanged()
@@ -700,11 +705,8 @@ class PlayerController(
                 return
             }
         }
-        if (outroDone || outroBeforeEndMs !in 1..MAX_HEAD_TAIL_MS) return
-        if (dur < MIN_AUTO_OUTRO_DURATION_MS || outroBeforeEndMs > dur / 3) return
-        val effIntro = if (introEndMs in 1..(dur / 3)) introEndMs else 0L
-        val at = dur - outroBeforeEndMs
-        if (at - effIntro < MIN_MAIN_CONTENT_MS) return
+        if (outroDone) return
+        val at = resolveAutoOutroTriggerMs(introEndMs, outroBeforeEndMs, dur) ?: return
         if (pos < at || pos > dur + 5_000L) {
             outroHitTicks = 0
             return
@@ -774,24 +776,60 @@ class PlayerController(
 
     companion object {
         private const val MAX_HEAD_TAIL_MS = 600_000L
-        private const val MIN_AUTO_OUTRO_DURATION_MS = 180_000L
-        private const val MIN_MAIN_CONTENT_MS = 90_000L
+        private const val MIN_AUTO_OUTRO_DURATION_MS = 30_000L
+        private const val MIN_MAIN_CONTENT_MS = 15_000L
+        private const val MIN_INTRO_REMAINING_MS = 15_000L
+
+        private val OBJ_REGEX = Regex("""\{[^{}]*\}""")
+        private val TYPE_REGEX = Regex(""""type"\s*:\s*"([^"]+)"""")
+
+        private fun longField(obj: String, key: String): Long? =
+            Regex(""""$key"\s*:\s*(-?\d+)""").find(obj)?.groupValues?.get(1)?.toLongOrNull()
+
+        internal fun resolveSliderSeekTargetMs(durationMs: Long, fraction: Float, isLive: Boolean): Long? {
+            if (isLive || durationMs <= 0L || !fraction.isFinite()) return null
+            return (durationMs * fraction.coerceIn(0f, 1f)).toLong().coerceIn(0L, durationMs)
+        }
+
+        internal fun shouldRevertAutoSkippedIntro(introEndMs: Long, durationMs: Long): Boolean =
+            introEndMs > 0L && durationMs in 1L..(introEndMs + MIN_INTRO_REMAINING_MS)
+
+        internal fun resolveAutoOutroTriggerMs(introEndMs: Long, outroBeforeEndMs: Long, durationMs: Long): Long? {
+            if (outroBeforeEndMs !in 1L..MAX_HEAD_TAIL_MS) return null
+            if (durationMs < MIN_AUTO_OUTRO_DURATION_MS || outroBeforeEndMs > durationMs / 3L) return null
+            val effIntro = if (introEndMs in 1L..(durationMs / 3L)) introEndMs else 0L
+            val at = durationMs - outroBeforeEndMs
+            return if (at - effIntro >= MIN_MAIN_CONTENT_MS) at else null
+        }
+
+        internal fun encodeHeadTail(
+            introEndMs: Long,
+            outroBeforeEndMs: Long,
+            ranges: List<Pair<Long, Long>>,
+        ): String? {
+            val parts = ArrayList<String>()
+            if (introEndMs > 0L) parts += """{"type":"intro","endMs":${introEndMs.coerceAtMost(MAX_HEAD_TAIL_MS)}}"""
+            if (outroBeforeEndMs > 0L) parts += """{"type":"outro","beforeEndMs":${outroBeforeEndMs.coerceAtMost(MAX_HEAD_TAIL_MS)}}"""
+            for ((s, e) in ranges) {
+                if (e > s && s >= 0L) parts += """{"type":"range","startMs":$s,"endMs":$e}"""
+            }
+            return if (parts.isEmpty()) null else parts.joinToString(",", "[", "]")
+        }
 
         internal fun parseHeadTail(json: String?): HeadTailParsed {
-            if (json == null) return HeadTailParsed()
-            val arr = try { JSONArray(json) } catch (_: org.json.JSONException) { return HeadTailParsed() }
+            if (json.isNullOrBlank()) return HeadTailParsed()
             var intro = 0L
             var outro = 0L
             val ranges = ArrayList<Pair<Long, Long>>()
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                when (o.optString("type")) {
-                    "intro" -> intro = o.optLong("endMs").coerceIn(0L, MAX_HEAD_TAIL_MS)
-                    "outro" -> outro = o.optLong("beforeEndMs").coerceIn(0L, MAX_HEAD_TAIL_MS)
+            for (m in OBJ_REGEX.findAll(json)) {
+                val obj = m.value
+                when (TYPE_REGEX.find(obj)?.groupValues?.get(1)) {
+                    "intro" -> longField(obj, "endMs")?.let { intro = it.coerceIn(0L, MAX_HEAD_TAIL_MS) }
+                    "outro" -> longField(obj, "beforeEndMs")?.let { outro = it.coerceIn(0L, MAX_HEAD_TAIL_MS) }
                     "range" -> {
-                        val s = o.optLong("startMs")
-                        val e = o.optLong("endMs")
-                        if (e > s && s >= 0) ranges.add(s to e)
+                        val s = longField(obj, "startMs") ?: continue
+                        val e = longField(obj, "endMs") ?: continue
+                        if (e > s && s >= 0L) ranges.add(s to e)
                     }
                 }
             }

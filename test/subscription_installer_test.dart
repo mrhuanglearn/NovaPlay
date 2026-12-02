@@ -9,7 +9,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:uzv_reimpl/app/providers.dart';
 import 'package:uzv_reimpl/core/json_store.dart';
-import 'package:uzv_reimpl/features/catpaw/spider_api.dart';
+import 'package:uzv_reimpl/core/node_bridge.dart';
+import 'package:uzv_reimpl/features/catpaw/catpaw_client.dart';
 import 'package:uzv_reimpl/features/subscription/subscription.dart';
 
 /// The layout the original documents (`https://user:pass@host/index.js.md5`): the URL users paste is the checksum
@@ -226,8 +227,7 @@ void main() {
       expect(requestedPaths.toSet(), {'/sub/index.js.md5', '/sub/index.config.js.md5'});
     });
 
-    test('runStartupSubscriptionAutoUpdate syncs all autoUpdate subscriptions and reloads active runtime on update',
-        () async {
+    test('cold-start catpawRuntimeProvider syncs active autoUpdate subscription BEFORE starting worker once', () async {
       put('/a/index.js', script);
       put('/b/index.js', script);
       final subA = await service.addNetwork(url: '${base()}/a/index.js.md5', name: 'Active', autoUpdate: true);
@@ -237,166 +237,269 @@ void main() {
       put('/a/index.js', scriptV2);
       clock = clock.add(const Duration(hours: 2));
 
-      var runtimeBuilds = 0;
+      final spiderServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => spiderServer.close(force: true));
+      spiderServer.listen((req) {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write('{"video":{"sites":[{"key":"demo","name":"Demo","api":"/spider/demo/3"}]}}')
+          ..close();
+      });
+
+      final bridge = _RecordingNodeBridge();
+      final startedScripts = <String>[];
       final container = ProviderContainer(overrides: [
+        nodeBridgeProvider.overrideWithValue(bridge),
+        catpawClientProvider.overrideWith((ref) {
+          final c = _RecordingCatpawClient(bridge, spiderServer.port, (scriptPath) {
+            startedScripts.add(File(scriptPath).readAsStringSync());
+          });
+          ref.onDispose(c.dispose);
+          return c;
+        }),
         subscriptionRepositoryProvider.overrideWithValue(repo),
         subscriptionInstallerProvider.overrideWithValue(service.installer),
         subscriptionServiceProvider.overrideWithValue(service),
         settingsStoreProvider.overrideWithValue(JsonStore('settings.json', baseDir: dir)),
-        catpawRuntimeProvider.overrideWith((ref) async {
-          runtimeBuilds++;
-          final subs = await ref.read(subscriptionsProvider.future);
-          return SpiderRuntime(
-            subscription: subs.first,
-            api: SpiderApi(2333, baseUrl: 'http://127.0.0.1:2333'),
-            sites: const [],
-          );
-        }),
+        subscriptionProfilesStoreProvider.overrideWithValue(JsonStore('profiles.json', baseDir: dir)),
       ]);
       addTearDown(container.dispose);
 
-      await container.read(catpawRuntimeProvider.future);
-      expect(runtimeBuilds, 1);
+      var runtimeEvents = 0;
+      container.listen<AsyncValue<SpiderRuntime?>>(catpawRuntimeProvider, (_, next) {
+        if (next.hasValue) runtimeEvents++;
+      });
 
-      await runStartupSubscriptionAutoUpdate(container);
-      await container.read(catpawRuntimeProvider.future);
+      final rt = await container.read(catpawRuntimeProvider.future);
+      expect(rt?.sites.single.key, 'demo');
+      expect(startedScripts, [scriptV2], reason: 'worker started ONCE directly on updated V2 script');
+      expect(runtimeEvents, 1, reason: 'no second hot-reload of catpawRuntimeProvider');
 
+      // Give secondary non-active quiet sync a moment to finish stamping disk without touching runtime.
+      await Future<void>.delayed(const Duration(milliseconds: 80));
       final all = await repo.all();
       final savedA = all.firstWhere((s) => s.key == subA.key);
       final savedB = all.firstWhere((s) => s.key == subB.key);
       expect(savedA.installedMd5, md5Of(scriptV2));
-      expect(savedA.updatedAt, clock.millisecondsSinceEpoch, reason: 'active autoUpdate stamped and updated');
-      expect(savedB.updatedAt, clock.millisecondsSinceEpoch, reason: 'non-active autoUpdate also checked and stamped');
-      expect(runtimeBuilds, greaterThanOrEqualTo(2), reason: 'active runtime reloaded onto newly downloaded script');
+      expect(savedA.updatedAt, clock.millisecondsSinceEpoch);
+      expect(savedB.updatedAt, clock.millisecondsSinceEpoch, reason: 'non-active autoUpdate synced quietly on disk');
+      expect(runtimeEvents, 1, reason: 'quiet non-active sync never invalidated catpawRuntimeProvider');
     });
 
-    test('runStartupSubscriptionAutoUpdate silently keeps cached script when an autoUpdate source is unreachable',
-        () async {
-      final tmpServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      tmpServer.listen((req) async {
-        if (req.uri.path == '/dead/index.js.md5') {
-          req.response.write('${md5Of(script)}\n');
-        } else {
-          req.response.write(script);
+    test('cold-start autoUpdate retries once after timeout and succeeds on attempt 2', () async {
+      const scriptV2 = 'module.exports = { start() {}, v: "retry_ok_v2" };';
+      var scriptAttempts = 0;
+      final retryServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => retryServer.close(force: true));
+      retryServer.listen((req) async {
+        if (req.uri.path == '/retry/index.js.md5') {
+          req.response.write('${md5Of(scriptAttempts == 0 ? script : scriptV2)}\n');
+          await req.response.close();
+          return;
         }
+        if (req.uri.path == '/retry/index.js') {
+          final attempt = ++scriptAttempts;
+          if (attempt == 1) {
+            req.response.write(script);
+            await req.response.close();
+          } else if (attempt == 2) {
+            // Cold-start attempt 1: stall past startupAutoUpdateAttemptTimeoutProvider.
+            await Future<void>.delayed(const Duration(milliseconds: 300));
+            await req.response.close().catchError((_) {});
+          } else {
+            // Cold-start attempt 2 (the 1 retry): succeeds fast!
+            req.response.write(scriptV2);
+            await req.response.close();
+          }
+          return;
+        }
+        req.response.statusCode = 404;
         await req.response.close();
       });
-      final deadSub = await service.addNetwork(
-        url: 'http://127.0.0.1:${tmpServer.port}/dead/index.js.md5',
-        name: 'USB Tunnel',
+
+      final subRetry = await service.addNetwork(
+        url: 'http://127.0.0.1:${retryServer.port}/retry/index.js.md5',
+        name: 'SlowOnceSub',
         autoUpdate: true,
       );
-      final initialUpdatedAt = deadSub.updatedAt;
-      await tmpServer.close(force: true);
+      expect(scriptAttempts, 1);
 
-      clock = clock.add(const Duration(hours: 1));
+      final spiderServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => spiderServer.close(force: true));
+      spiderServer.listen((req) {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write('{"video":{"sites":[]}}')
+          ..close();
+      });
+
+      final bridge = _RecordingNodeBridge();
+      final startedMd5s = <String>[];
+      final fallbackNotices = <String>[];
       final container = ProviderContainer(overrides: [
+        startupAutoUpdateAttemptTimeoutProvider.overrideWithValue(const Duration(milliseconds: 70)),
+        startupAutoUpdateFallbackHookProvider.overrideWithValue(fallbackNotices.add),
+        nodeBridgeProvider.overrideWithValue(bridge),
+        catpawClientProvider.overrideWith((ref) {
+          final c = _RecordingCatpawClient(bridge, spiderServer.port, (scriptPath) {
+            startedMd5s.add(md5.convert(File(scriptPath).readAsBytesSync()).toString());
+          });
+          ref.onDispose(c.dispose);
+          return c;
+        }),
         subscriptionRepositoryProvider.overrideWithValue(repo),
         subscriptionInstallerProvider.overrideWithValue(service.installer),
         subscriptionServiceProvider.overrideWithValue(service),
-        settingsStoreProvider.overrideWithValue(JsonStore('settings_dead.json', baseDir: dir)),
+        settingsStoreProvider.overrideWithValue(JsonStore('settings_retry_once.json', baseDir: dir)),
+        subscriptionProfilesStoreProvider.overrideWithValue(JsonStore('profiles.json', baseDir: dir)),
       ]);
       addTearDown(container.dispose);
 
-      await runStartupSubscriptionAutoUpdate(container);
-      final saved = (await repo.all()).single;
-      expect(saved.installedMd5, md5Of(script));
-      expect(saved.updatedAt, initialUpdatedAt, reason: 'unreachable background check leaves cached record untouched');
+      await container.read(catpawRuntimeProvider.future);
+      expect(scriptAttempts, 3, reason: 'initial add (1) + timed-out attempt 1 (2) + successful retry attempt 2 (3)');
+      expect(startedMd5s, [md5Of(scriptV2)], reason: 'worker started once on V2 after retry succeeded');
+      expect(fallbackNotices, isEmpty);
+      final subDir = Directory('${dir.path}/subscriptions/${subRetry.key}');
+      expect(subDir.listSync().where((e) => e.path.endsWith('.tmp')), isEmpty);
     });
 
     test(
-        'iosStartupSubscriptionGateProvider updates before home entry and lets slow downloads finish in background after timeout',
+        'cold-start autoUpdate cancels both timed-out attempts, boots local cached V1 once, emits fallback notice, and never hot-reloads later',
         () async {
-      put('/ios/index.js', script);
-      final subIos = await service.addNetwork(url: '${base()}/ios/index.js.md5', name: 'iOS Sub', autoUpdate: true);
-
-      // 1. Fast remote update finishes inside gate -> runtime starts ONCE on the updated script (no double refresh).
-      const scriptV2 = 'module.exports = { start() {}, v: "ios_v2" };';
-      put('/ios/index.js', scriptV2);
-      clock = clock.add(const Duration(hours: 1));
-      var fastBuilds = 0;
-      String? startedMd5;
-      final fastContainer = ProviderContainer(overrides: [
-        iosStartupGateEnabledProvider.overrideWithValue(true),
-        iosStartupGateTimeoutProvider.overrideWithValue(const Duration(seconds: 3)),
-        subscriptionRepositoryProvider.overrideWithValue(repo),
-        subscriptionInstallerProvider.overrideWithValue(service.installer),
-        subscriptionServiceProvider.overrideWithValue(service),
-        settingsStoreProvider.overrideWithValue(JsonStore('settings.json', baseDir: dir)),
-        catpawRuntimeProvider.overrideWith((ref) async {
-          await ref.watch(iosStartupSubscriptionGateProvider.future);
-          fastBuilds++;
-          final installed = await service.installer.installedScript(subIos);
-          startedMd5 = installed?.md5;
-          final subs = await ref.read(subscriptionsProvider.future);
-          return SpiderRuntime(
-            subscription: subs.first,
-            api: SpiderApi(2333, baseUrl: 'http://127.0.0.1:2333'),
-            sites: const [],
-          );
-        }),
-      ]);
-      addTearDown(fastContainer.dispose);
-
-      await fastContainer.read(iosStartupSubscriptionGateProvider.future);
-      await fastContainer.read(catpawRuntimeProvider.future);
-      expect(fastBuilds, 1, reason: 'home runtime initialized exactly once after gate');
-      expect(startedMd5, md5Of(scriptV2), reason: 'already running the updated V2 script on first boot');
-
-      // 2. Slow remote server exceeds gate timeout -> enters immediately on local cache, keeps download alive, and
-      // hot-reloads runtime once the background download finishes.
-      const scriptV3 = 'module.exports = { start() {}, v: "ios_v3" };';
+      const scriptV3 = 'module.exports = { start() {}, v: "late_v3" };';
+      var md5Hits = 0;
+      var jsHits = 0;
       final slowServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => slowServer.close(force: true));
       slowServer.listen((req) async {
-        await Future<void>.delayed(const Duration(milliseconds: 160));
-        if (req.uri.path == '/ios/index.js.md5') {
-          req.response.write('${md5Of(scriptV3)}\n');
-        } else if (req.uri.path == '/ios/index.js') {
-          req.response.write(scriptV3);
-        } else {
-          req.response.statusCode = 404;
+        if (req.uri.path == '/slow/index.js.md5') {
+          final n = ++md5Hits;
+          req.response.write('${md5Of(n == 1 ? script : scriptV3)}\n');
+          await req.response.close();
+          return;
         }
-        await req.response.close().catchError((_) {});
+        if (req.uri.path == '/slow/index.js') {
+          final n = ++jsHits;
+          if (n == 1) {
+            req.response.write(script);
+            await req.response.close();
+          } else {
+            // Both startup attempts stall past 60ms, then try to finish at 180ms.
+            await Future<void>.delayed(const Duration(milliseconds: 180));
+            req.response.write(scriptV3);
+            await req.response.close().catchError((_) {});
+          }
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
       });
-      final slowSub = subIos.copyWith(indexJsUrl: 'http://127.0.0.1:${slowServer.port}/ios/index.js.md5');
-      await repo.save([slowSub]);
 
-      var timeoutBuilds = 0;
-      String? currentMd5;
-      final timeoutContainer = ProviderContainer(overrides: [
-        iosStartupGateEnabledProvider.overrideWithValue(true),
-        iosStartupGateTimeoutProvider.overrideWithValue(const Duration(milliseconds: 60)),
+      final slowSub = await service.addNetwork(
+        url: 'http://127.0.0.1:${slowServer.port}/slow/index.js.md5',
+        name: '极慢订阅',
+        autoUpdate: true,
+      );
+
+      final spiderServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => spiderServer.close(force: true));
+      spiderServer.listen((req) {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write('{"video":{"sites":[]}}')
+          ..close();
+      });
+
+      final bridge = _RecordingNodeBridge();
+      final startedMd5s = <String>[];
+      final fallbackNotices = <String>[];
+      var runtimeDataCount = 0;
+      final container = ProviderContainer(overrides: [
+        startupAutoUpdateAttemptTimeoutProvider.overrideWithValue(const Duration(milliseconds: 60)),
+        startupAutoUpdateFallbackHookProvider.overrideWithValue(fallbackNotices.add),
+        nodeBridgeProvider.overrideWithValue(bridge),
+        catpawClientProvider.overrideWith((ref) {
+          final c = _RecordingCatpawClient(bridge, spiderServer.port, (scriptPath) {
+            startedMd5s.add(md5.convert(File(scriptPath).readAsBytesSync()).toString());
+          });
+          ref.onDispose(c.dispose);
+          return c;
+        }),
         subscriptionRepositoryProvider.overrideWithValue(repo),
         subscriptionInstallerProvider.overrideWithValue(service.installer),
         subscriptionServiceProvider.overrideWithValue(service),
-        settingsStoreProvider.overrideWithValue(JsonStore('settings_slow.json', baseDir: dir)),
-        catpawRuntimeProvider.overrideWith((ref) async {
-          await ref.watch(iosStartupSubscriptionGateProvider.future);
-          timeoutBuilds++;
-          currentMd5 = (await service.installer.installedScript(slowSub))?.md5;
-          return SpiderRuntime(
-            subscription: slowSub,
-            api: SpiderApi(2333, baseUrl: 'http://127.0.0.1:2333'),
-            sites: const [],
-          );
-        }),
+        settingsStoreProvider.overrideWithValue(JsonStore('settings_both_fail.json', baseDir: dir)),
+        subscriptionProfilesStoreProvider.overrideWithValue(JsonStore('profiles.json', baseDir: dir)),
       ]);
-      addTearDown(timeoutContainer.dispose);
-      timeoutContainer.listen<AsyncValue<SpiderRuntime?>>(catpawRuntimeProvider, (_, __) {}, fireImmediately: true);
+      addTearDown(container.dispose);
+      container.listen<AsyncValue<SpiderRuntime?>>(catpawRuntimeProvider, (_, next) {
+        if (next.hasValue) runtimeDataCount++;
+      });
 
-      await timeoutContainer.read(iosStartupSubscriptionGateProvider.future);
-      await timeoutContainer.read(catpawRuntimeProvider.future);
-      expect(timeoutBuilds, 1, reason: 'entered home immediately on local cache when gate timed out');
-      expect(currentMd5, md5Of(scriptV2), reason: 'booted onto local cached V2 script');
+      await container.read(catpawRuntimeProvider.future);
+      expect(jsHits, 3, reason: 'add (1) + attempt 1 (2) + retry 1 (3)');
+      expect(startedMd5s, [md5Of(script)], reason: 'fell back to cached V1 once');
+      expect(fallbackNotices, ['极慢订阅'], reason: 'emitted fallback failure notice once');
+      expect(runtimeDataCount, 1);
 
-      final deadline = DateTime.now().add(const Duration(seconds: 3));
-      while (timeoutBuilds < 2 && DateTime.now().isBefore(deadline)) {
-        await Future<void>.delayed(const Duration(milliseconds: 30));
-      }
-      await timeoutContainer.read(catpawRuntimeProvider.future);
-      expect(timeoutBuilds, 2, reason: 'uncancelled gate download finished in background and hot-reloaded runtime');
-      expect(currentMd5, md5Of(scriptV3), reason: 'reloaded onto newly downloaded V3 script');
+      // Wait well past 180ms server completion: cancelled requests MUST NOT write V3 or reload catpawRuntimeProvider!
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect((await service.installer.installedScript(slowSub))?.md5, md5Of(script));
+      expect(runtimeDataCount, 1, reason: 'never hot-reloaded in background after fallback');
+    });
+
+    test('cold-start autoUpdate with no local cache surfaces error and recovers on manual retry', () async {
+      final uncachedSub = Subscription(
+        key: 'uncached_1',
+        name: 'UncachedSub',
+        indexJsUrl: '${base()}/uncached/index.js.md5',
+        autoUpdate: true,
+      );
+      await repo.save([uncachedSub]);
+
+      final spiderServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => spiderServer.close(force: true));
+      spiderServer.listen((req) {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write('{"video":{"sites":[]}}')
+          ..close();
+      });
+
+      final bridge = _RecordingNodeBridge();
+      final startedMd5s = <String>[];
+      final container = ProviderContainer(overrides: [
+        startupAutoUpdateAttemptTimeoutProvider.overrideWithValue(const Duration(milliseconds: 80)),
+        nodeBridgeProvider.overrideWithValue(bridge),
+        catpawClientProvider.overrideWith((ref) {
+          final c = _RecordingCatpawClient(bridge, spiderServer.port, (scriptPath) {
+            startedMd5s.add(md5.convert(File(scriptPath).readAsBytesSync()).toString());
+          });
+          ref.onDispose(c.dispose);
+          return c;
+        }),
+        subscriptionRepositoryProvider.overrideWithValue(repo),
+        subscriptionInstallerProvider.overrideWithValue(service.installer),
+        subscriptionServiceProvider.overrideWithValue(service),
+        settingsStoreProvider.overrideWithValue(JsonStore('settings_uncached.json', baseDir: dir)),
+        subscriptionProfilesStoreProvider.overrideWithValue(JsonStore('profiles.json', baseDir: dir)),
+      ]);
+      addTearDown(container.dispose);
+
+      // Remote returns 404 and there is no cached script on disk -> must fail cleanly.
+      await expectLater(container.read(catpawRuntimeProvider.future), throwsA(anything));
+      expect(startedMd5s, isEmpty);
+
+      // Bring remote online and simulate tapping Retry on HomeScreen error state.
+      put('/uncached/index.js', script);
+      allowStartupAutoUpdateRetryOnManualRetry(container);
+      container.invalidate(catpawRuntimeProvider);
+      await container.read(catpawRuntimeProvider.future);
+      expect(startedMd5s, [md5Of(script)]);
     });
 
     test('background refresh reports errors via onBackgroundError while preserving null return contract', () async {
@@ -421,99 +524,7 @@ void main() {
       expect(unreachableErrors, hasLength(1));
     });
 
-    test('background failure and timeout do not stamp cooldown and retryPendingSubscriptionAutoUpdates recovers',
-        () async {
-      put('/retry/index.js', script);
-      await service.addNetwork(url: '${base()}/retry/index.js.md5', name: 'RetrySub', autoUpdate: true);
-
-      // 1. Background check fails (server returns 404/offline) -> no cooldown stamped, pending retry recorded.
-      files.remove('/retry/index.js.md5');
-      var runtimeBuilds = 0;
-      var confirmDialogCalls = 0;
-      final container = ProviderContainer(overrides: [
-        subscriptionRepositoryProvider.overrideWithValue(repo),
-        subscriptionInstallerProvider.overrideWithValue(service.installer),
-        subscriptionServiceProvider.overrideWithValue(service),
-        settingsStoreProvider.overrideWithValue(JsonStore('settings_retry.json', baseDir: dir)),
-        catpawRuntimeProvider.overrideWith((ref) async {
-          runtimeBuilds++;
-          final subs = await ref.read(subscriptionsProvider.future);
-          return SpiderRuntime(
-            subscription: subs.first,
-            api: SpiderApi(2333, baseUrl: 'http://127.0.0.1:2333'),
-            sites: const [],
-          );
-        }),
-      ]);
-      addTearDown(container.dispose);
-
-      await container.read(catpawRuntimeProvider.future);
-      expect(runtimeBuilds, 1);
-
-      await runStartupSubscriptionAutoUpdate(container);
-      expect((await repo.all()).single.installedMd5, md5Of(script));
-
-      // Immediately (<15s!) bring server back with V2 + mismatched config md5 (background must NOT ask modal confirm).
-      const scriptV2 = 'module.exports = { start() {}, v: "recovered_v2" };';
-      put('/retry/index.js', scriptV2);
-      put('/retry/index.config.js', config, md5Text: 'f' * 32);
-      clock = clock.add(const Duration(minutes: 5));
-
-      await retryPendingSubscriptionAutoUpdates(container);
-      await container.read(catpawRuntimeProvider.future);
-      expect((await repo.all()).single.installedMd5, md5Of(scriptV2));
-      expect(runtimeBuilds, greaterThanOrEqualTo(2));
-      expect(confirmDialogCalls, 0);
-
-      // Once succeeded, another immediate retryPendingSubscriptionAutoUpdates is a no-op (0 HTTP calls).
-      requestedPaths.clear();
-      await retryPendingSubscriptionAutoUpdates(container);
-      expect(requestedPaths, isEmpty);
-
-      // 2. Overall autoUpdate timeout cancels zombie slow download, clears slot, and records retry-pending.
-      final zombieServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => zombieServer.close(force: true));
-      var zombieHealthy = false;
-      const scriptV3 = 'module.exports = { start() {}, v: "recovered_v3" };';
-      zombieServer.listen((req) async {
-        if (!zombieHealthy) {
-          // Hang longer than autoUpdateTimeoutProvider without closing.
-          await Future<void>.delayed(const Duration(seconds: 2));
-          await req.response.close().catchError((_) {});
-          return;
-        }
-        if (req.uri.path == '/zombie/index.js.md5') {
-          req.response.write('${md5Of(scriptV3)}\n');
-        } else if (req.uri.path == '/zombie/index.js') {
-          req.response.write(scriptV3);
-        } else {
-          req.response.statusCode = 404;
-        }
-        await req.response.close();
-      });
-      final zombieSub = (await repo.all()).single.copyWith(
-            indexJsUrl: 'http://127.0.0.1:${zombieServer.port}/zombie/index.js.md5',
-          );
-      await repo.save([zombieSub]);
-
-      final zombieContainer = ProviderContainer(overrides: [
-        autoUpdateTimeoutProvider.overrideWithValue(const Duration(milliseconds: 80)),
-        subscriptionRepositoryProvider.overrideWithValue(repo),
-        subscriptionInstallerProvider.overrideWithValue(service.installer),
-        subscriptionServiceProvider.overrideWithValue(service),
-        settingsStoreProvider.overrideWithValue(JsonStore('settings_zombie.json', baseDir: dir)),
-      ]);
-      addTearDown(zombieContainer.dispose);
-
-      await runStartupSubscriptionAutoUpdate(zombieContainer).timeout(const Duration(seconds: 1));
-      expect((await repo.all()).single.installedMd5, md5Of(scriptV2), reason: 'timed out zombie check kept V2');
-
-      zombieHealthy = true;
-      await retryPendingSubscriptionAutoUpdates(zombieContainer);
-      expect((await repo.all()).single.installedMd5, md5Of(scriptV3), reason: 'retry after timeout updated to V3');
-    });
-
-    test('manual refresh preempts and cancels an in-flight background autoUpdate', () async {
+    test('manual refresh preempts and cancels an in-flight startup autoUpdate', () async {
       const scriptV2 = 'module.exports = { start() {}, v: "manual_v2" };';
       var scriptFetches = 0;
       final bgScriptStarted = Completer<void>();
@@ -529,17 +540,14 @@ void main() {
         if (req.uri.path == '/dual/index.js') {
           final n = ++scriptFetches;
           if (n == 1) {
-            // Initial addNetwork install.
             req.response.write(script);
             await req.response.close();
           } else if (n == 2) {
-            // Background autoUpdate download: stall mid-flight until preempted.
             if (!bgScriptStarted.isCompleted) bgScriptStarted.complete();
             await releaseStalledBg.future;
             req.response.write(scriptV2);
             await req.response.close().catchError((_) {});
           } else {
-            // Manual refresh download: succeeds immediately!
             req.response.write(scriptV2);
             await req.response.close();
           }
@@ -564,10 +572,9 @@ void main() {
       ]);
       addTearDown(container.dispose);
 
-      final bgFuture = runStartupSubscriptionAutoUpdate(container);
+      final bgFuture = syncSubscriptionWithRetry(container, dualSub, maxAttempts: 1);
       await bgScriptStarted.future.timeout(const Duration(seconds: 2));
 
-      // Preempt background autoUpdate just as SubscriptionsScreen._refreshOne / _refreshAll does.
       cancelBackgroundAutoUpdate(container, dualSub.key);
       clock = clock.add(const Duration(minutes: 10));
       final updated = await service.refresh(dualSub);
@@ -762,4 +769,42 @@ class _NullMd5Installer extends SubscriptionInstaller {
 
   @override
   Future<String?> remoteMd5(Subscription sub) async => null;
+}
+
+class _RecordingNodeBridge extends NodeBridge {
+  final _controllers = <String, StreamController<String>>{};
+
+  @override
+  Future<void> start() async {
+    (_controllers['status'] ??= StreamController<String>.broadcast()).add('Node ready, version v20.0.0');
+  }
+
+  @override
+  Future<void> send(String channel, String message) async {}
+
+  @override
+  Stream<String> listen(String channel) =>
+      (_controllers[channel] ??= StreamController<String>.broadcast()).stream;
+}
+
+class _RecordingCatpawClient extends CatpawClient {
+  _RecordingCatpawClient(super.bridge, this.portToReturn, this.onStartScript);
+  final int portToReturn;
+  final void Function(String scriptPath) onStartScript;
+
+  @override
+  Future<int> startAndWait({
+    required String name,
+    required String scriptPath,
+    String? configPath,
+    int? port,
+    bool force = false,
+    bool enableNetLog = false,
+    bool enableLog = true,
+    Map<String, String>? env,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    onStartScript(scriptPath);
+    return portToReturn;
+  }
 }

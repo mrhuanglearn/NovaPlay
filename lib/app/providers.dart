@@ -253,7 +253,20 @@ class ActiveSubscriptionKey extends AsyncNotifier<String?> {
 
 final activeSubscriptionKeyProvider = AsyncNotifierProvider<ActiveSubscriptionKey, String?>(ActiveSubscriptionKey.new);
 
-/// A running catpaw instance plus its list of sites.
+final spiderApiFactoryProvider = Provider<
+    SpiderApi Function(
+      int port, {
+      String? baseUrl,
+      required Duration receiveTimeout,
+      Future<int?> Function()? onConnectionErrorRecover,
+    })>(
+  (_) => (port, {baseUrl, required receiveTimeout, onConnectionErrorRecover}) => SpiderApi(
+        port,
+        baseUrl: baseUrl,
+        receiveTimeout: receiveTimeout,
+        onConnectionErrorRecover: onConnectionErrorRecover,
+      ),
+);
 class SpiderRuntime {
   const SpiderRuntime({required this.subscription, required this.api, required this.sites});
   final Subscription subscription;
@@ -261,191 +274,178 @@ class SpiderRuntime {
   final List<SpiderSite> sites;
 }
 
-/// Enabled on iOS cold start (and overridable in tests): waits for `autoUpdate` subscriptions to sync before
-/// entering the home screen so the initial page never double-refreshes; falls back to local cache on timeout.
-final iosStartupGateEnabledProvider = Provider<bool>((_) => Platform.isIOS);
-final iosStartupGateTimeoutProvider = Provider<Duration>((_) => const Duration(seconds: 4));
-final autoUpdateTimeoutProvider = Provider<Duration>((_) => const Duration(seconds: 45));
+/// Per-attempt timeout for cold-start subscription `autoUpdate` (checks `.md5` within 6s and, if changed, bounds slow
+/// `index.js` downloads to 20s per attempt so startup never hangs indefinitely). Manual refresh/add/edit does not use this.
+final startupAutoUpdateAttemptTimeoutProvider = Provider<Duration>((_) => const Duration(seconds: 20));
+final startupAutoUpdateEnabledProvider = Provider<bool>((_) => true);
+final startupAutoUpdateFallbackHookProvider = Provider<void Function(String subName)?>((_) => null);
 
-/// Container-scoped tracker for the currently running local CatPaw worker key and in-flight background auto-updates.
+/// Container-scoped tracker for the currently running local CatPaw worker key and cold-start `autoUpdate` state.
 class _CatpawRuntimeState {
   String? lastRunningSubKey;
   bool disposed = false;
-  bool iosStartupGateCompleted = false;
-  final Set<String> checkingAutoUpdate = {};
-  final Map<String, CancelToken> activeAutoUpdateTokens = {};
-  final Set<String> pendingAutoUpdateRetry = {};
-  final Set<String> autoCheckedOkThisSession = {};
-  final Map<String, int> lastAutoCheckedMs = {};
+  bool coldStartSyncExecuted = false;
+  final Set<String> coldStartFailedSubKeys = {};
+  final Set<String> retryingFailedSubKeys = {};
+  final Map<String, Set<CancelToken>> activeAutoUpdateTokens = {};
 }
 
 final _catpawRuntimeStateProvider = Provider((ref) {
   final s = _CatpawRuntimeState();
   ref.onDispose(() {
     s.disposed = true;
-    for (final t in s.activeAutoUpdateTokens.values) {
-      if (!t.isCancelled) t.cancel('container disposed');
+    for (final set in s.activeAutoUpdateTokens.values) {
+      for (final t in set) {
+        if (!t.isCancelled) t.cancel('container disposed');
+      }
     }
     s.activeAutoUpdateTokens.clear();
   });
   return s;
 });
 
-/// Cancels any in-flight background `autoUpdate` for [subKey] so a manual refresh or edit can proceed immediately.
+/// Cancels any in-flight startup `autoUpdate` for [subKey] so a manual refresh, edit, or delete can proceed immediately.
 void cancelBackgroundAutoUpdate(ProviderContainer container, String subKey) {
   final tracker = container.read(_catpawRuntimeStateProvider);
-  final token = tracker.activeAutoUpdateTokens.remove(subKey);
-  if (token != null && !token.isCancelled) {
-    token.cancel('preempted by manual refresh');
+  tracker.coldStartFailedSubKeys.remove(subKey);
+  tracker.retryingFailedSubKeys.remove(subKey);
+  final tokens = tracker.activeAutoUpdateTokens.remove(subKey);
+  if (tokens != null) {
+    for (final token in tokens) {
+      if (!token.isCancelled) {
+        token.cancel('preempted by manual refresh');
+      }
+    }
   }
-  tracker.checkingAutoUpdate.remove(subKey);
 }
 
-Future<void> _autoUpdateSubscription(
+/// Re-arms cold-start `autoUpdate` for subscriptions whose startup sync failed earlier in this session.
+/// Returns true if the currently active subscription is among those failed keys so an error-screen Retry can rebuild runtime.
+bool allowStartupAutoUpdateRetryOnManualRetry(ProviderContainer container) {
+  final tracker = container.read(_catpawRuntimeStateProvider);
+  if (tracker.coldStartFailedSubKeys.isEmpty) return false;
+  tracker.retryingFailedSubKeys.addAll(tracker.coldStartFailedSubKeys);
+  final subs = container.read(subscriptionsProvider).valueOrNull ?? const <Subscription>[];
+  final selected = container.read(activeSubscriptionKeyProvider).valueOrNull;
+  final activeKey = subs.any((s) => s.key == selected) ? selected : subs.firstOrNull?.key;
+  return activeKey != null && tracker.retryingFailedSubKeys.contains(activeKey);
+}
+
+void _emitStartupAutoUpdateFallbackNotice(ProviderContainer container, String subName) {
+  container.read(startupAutoUpdateFallbackHookProvider)?.call(subName);
+  bool tryShow() {
+    try {
+      if (rootMessengerKey.currentState == null) return false;
+      final ctx = rootNavigatorKey.currentContext ?? rootMessengerKey.currentContext;
+      final text = ctx != null && ctx.mounted
+          ? ctx.l10n.subscriptionAutoUpdateFallback(subName)
+          : '「$subName」自动更新失败，已加载本地缓存';
+      showToast(text);
+      return true;
+    } catch (_) {
+      return true; // No WidgetsBinding in headless unit tests: do not schedule another retry.
+    }
+  }
+
+  if (!tryShow()) {
+    Future<void>.delayed(Duration.zero, tryShow);
+  }
+}
+
+/// Runs a cold-start subscription sync bounded by [startupAutoUpdateAttemptTimeoutProvider] per attempt, retrying once
+/// (`maxAttempts = 2`) on timeout or error and hard-cancelling every failed attempt's [CancelToken] so no orphaned
+/// background download can finish later and trigger a second reload.
+Future<({bool updated, Object? error, bool cancelled})> syncSubscriptionWithRetry(
   ProviderContainer container,
   Subscription sub, {
-  bool reloadRuntimeOnUpdate = true,
-  bool Function()? shouldReloadRuntime,
-  CancelToken? cancelToken,
+  int maxAttempts = 2,
 }) async {
   final tracker = container.read(_catpawRuntimeStateProvider);
-  final nowMs = DateTime.now().millisecondsSinceEpoch;
-  final prevMs = tracker.lastAutoCheckedMs[sub.key];
-  if (tracker.disposed || (prevMs != null && nowMs - prevMs < 15000)) return;
-  if (!tracker.checkingAutoUpdate.add(sub.key)) return;
-  final token = cancelToken ?? CancelToken();
-  tracker.activeAutoUpdateTokens[sub.key] = token;
-  var timedOut = false;
-  var failed = false;
-  final timer = Timer(container.read(autoUpdateTimeoutProvider), () {
-    timedOut = true;
-    if (!token.isCancelled) token.cancel('background autoUpdate timeout');
-  });
-  try {
-    final updated = await container.read(subscriptionServiceProvider).refresh(
-          sub,
-          background: true,
-          cancelToken: token,
-          confirmConfigMismatch: null,
-          onBackgroundError: (_) {
-            if (!token.isCancelled) failed = true;
-          },
-        );
-    if (timedOut) failed = true;
-    if (tracker.disposed || token.isCancelled || failed) return;
-    container.invalidate(subscriptionsProvider);
-    final reload = shouldReloadRuntime != null ? shouldReloadRuntime() : reloadRuntimeOnUpdate;
-    if (updated != null && reload) {
-      final subs = await container.read(subscriptionsProvider.future);
-      if (tracker.disposed || token.isCancelled) return;
-      final selected = await container.read(activeSubscriptionKeyProvider.future);
-      final activeKey = subs.any((s) => s.key == selected) ? selected : subs.firstOrNull?.key;
-      if (activeKey == sub.key) {
-        container.invalidate(catpawRuntimeProvider);
-        container.invalidate(videoFeedProvider);
-        try {
-          final ctx = rootNavigatorKey.currentContext;
-          if (ctx != null && ctx.mounted) showToast(ctx.l10n.subscriptionUpdatedOne);
-        } catch (_) {}
+  if (tracker.disposed) return (updated: false, error: null, cancelled: true);
+  final attemptTimeout = container.read(startupAutoUpdateAttemptTimeoutProvider);
+  Object? lastError;
+
+  for (var attempt = 0; attempt < maxAttempts; attempt++) {
+    if (tracker.disposed) return (updated: false, error: null, cancelled: true);
+    final token = CancelToken();
+    final bucket = tracker.activeAutoUpdateTokens.putIfAbsent(sub.key, () => <CancelToken>{});
+    bucket.add(token);
+    var timedOut = false;
+    Object? bgError;
+    final timeoutGate = Completer<Subscription?>();
+    final timer = Timer(attemptTimeout, () {
+      timedOut = true;
+      if (!token.isCancelled) token.cancel('startup autoUpdate timeout');
+      if (!timeoutGate.isCompleted) {
+        timeoutGate.completeError(TimeoutException('startup autoUpdate timed out', attemptTimeout));
       }
-    }
-  } catch (e) {
-    if (timedOut || !token.isCancelled) failed = true;
-    debugPrint('background autoUpdate failed for ${sub.key}: $e');
-  } finally {
-    timer.cancel();
-    if (timedOut) failed = true;
-    if (!tracker.disposed) {
-      if (!failed && !token.isCancelled) {
-        tracker.pendingAutoUpdateRetry.remove(sub.key);
-        tracker.autoCheckedOkThisSession.add(sub.key);
-        tracker.lastAutoCheckedMs[sub.key] = DateTime.now().millisecondsSinceEpoch;
-      } else if (failed) {
-        tracker.pendingAutoUpdateRetry.add(sub.key);
-      }
-    }
-    if (identical(tracker.activeAutoUpdateTokens[sub.key], token)) {
-      tracker.activeAutoUpdateTokens.remove(sub.key);
-      tracker.checkingAutoUpdate.remove(sub.key);
-    }
-  }
-}
-
-/// Syncs every subscription with `自动更新` enabled in parallel at app start (or warm resume after >= 60s), stamping
-/// `updatedAt` and hot-reloading the active runtime if a newer script or config was downloaded.
-Future<void> runStartupSubscriptionAutoUpdate(ProviderContainer container) async {
-  try {
-    final subs = await container.read(subscriptionsProvider.future);
-    final targets = subs.where((s) => s.autoUpdate && !s.local && (s.indexJsUrl != null || s.cloudUrl != null)).toList();
-    if (targets.isEmpty) return;
-    await Future.wait(targets.map((s) => _autoUpdateSubscription(container, s)));
-  } catch (e) {
-    debugPrint('startup autoUpdate sweep failed: $e');
-  }
-}
-
-/// Retries background `autoUpdate` checks that failed earlier (plus the active `autoUpdate` subscription if it has
-/// not completed a remote check yet this session).
-Future<void> retryPendingSubscriptionAutoUpdates(ProviderContainer container) async {
-  final tracker = container.read(_catpawRuntimeStateProvider);
-  if (tracker.disposed) return;
-  try {
-    final subs = await container.read(subscriptionsProvider.future);
-    if (tracker.disposed || subs.isEmpty) return;
-    final selected = await container.read(activeSubscriptionKeyProvider.future);
-    final activeKey = subs.any((s) => s.key == selected) ? selected : subs.first.key;
-    final targets = subs.where((s) {
-      if (!s.autoUpdate || s.local || (s.indexJsUrl == null && s.cloudUrl == null)) return false;
-      return tracker.pendingAutoUpdateRetry.contains(s.key) ||
-          (s.key == activeKey && !tracker.autoCheckedOkThisSession.contains(s.key));
-    }).toList();
-    if (targets.isEmpty) return;
-    await Future.wait(targets.map((s) => _autoUpdateSubscription(container, s)));
-  } catch (e) {
-    debugPrint('retry pending autoUpdate failed: $e');
-  }
-}
-
-/// iOS cold-start subscription gate: waits up to [iosStartupGateTimeoutProvider] for `autoUpdate` subscriptions to
-/// finish checking/downloading before entering the home page; on timeout, lets in-flight downloads continue in the
-/// background and hot-reload the runtime once ready.
-final iosStartupSubscriptionGateProvider = FutureProvider<void>((ref) async {
-  if (!ref.watch(iosStartupGateEnabledProvider)) return;
-  final runtimeState = ref.read(_catpawRuntimeStateProvider);
-  if (runtimeState.iosStartupGateCompleted) return;
-  final timeout = ref.read(iosStartupGateTimeoutProvider);
-  Timer? timer;
-  try {
-    final subs = await ref.read(subscriptionsProvider.future);
-    final targets = subs.where((s) => s.autoUpdate && !s.local && (s.indexJsUrl != null || s.cloudUrl != null)).toList();
-    if (targets.isEmpty) return;
-    final gateTimeout = Completer<void>();
-    timer = Timer(timeout, () {
-      runtimeState.iosStartupGateCompleted = true;
-      if (!gateTimeout.isCompleted) gateTimeout.complete();
     });
-    await Future.any<void>([
-      Future.wait(targets.map((s) => _autoUpdateSubscription(
-            ref.container,
-            s,
-            shouldReloadRuntime: () => runtimeState.iosStartupGateCompleted,
-          ))),
-      gateTimeout.future,
-    ]);
-    if (gateTimeout.isCompleted) {
-      debugPrint('iOS startup subscription sync timed out after ${timeout.inMilliseconds}ms; continuing in background');
-    }
-  } catch (e) {
-    debugPrint('iOS startup subscription gate failed: $e');
-  } finally {
-    timer?.cancel();
-    runtimeState.iosStartupGateCompleted = true;
-  }
-});
 
-/// Checks remote MD5 in the background so `sub.autoUpdate` never blocks app startup.
-void _scheduleBackgroundAutoUpdateCheck(Ref ref, Subscription sub) {
-  unawaited(_autoUpdateSubscription(ref.container, sub));
+    try {
+      final refreshFuture = container.read(subscriptionServiceProvider).refresh(
+            sub,
+            background: true,
+            cancelToken: token,
+            confirmConfigMismatch: null,
+            onBackgroundError: (e) {
+              if (!token.isCancelled) bgError = e;
+            },
+          );
+      // Prevent unhandled async errors if timeoutGate wins before refreshFuture unwinds (e.g. hung DNS or test stub).
+      unawaited(refreshFuture.then<void>((_) {}, onError: (Object _) {}));
+      final updated = await Future.any<Subscription?>([refreshFuture, timeoutGate.future]);
+
+      if (timedOut) {
+        lastError = TimeoutException('startup autoUpdate timed out', attemptTimeout);
+      } else if (token.isCancelled || tracker.disposed) {
+        // Preempted externally (e.g. manual refresh or container disposal): stop immediately without retrying.
+        return (updated: false, error: null, cancelled: true);
+      } else if (bgError != null) {
+        lastError = bgError;
+      } else {
+        tracker.coldStartFailedSubKeys.remove(sub.key);
+        tracker.retryingFailedSubKeys.remove(sub.key);
+        return (updated: updated != null, error: null, cancelled: false);
+      }
+    } catch (e) {
+      if (!timedOut && (token.isCancelled || tracker.disposed)) {
+        return (updated: false, error: null, cancelled: true);
+      }
+      lastError = e;
+    } finally {
+      timer.cancel();
+      if (!token.isCancelled && (timedOut || lastError != null)) {
+        token.cancel('startup autoUpdate attempt failed');
+      }
+      bucket.remove(token);
+      if (bucket.isEmpty) tracker.activeAutoUpdateTokens.remove(sub.key);
+    }
+  }
+
+  return (updated: false, error: lastError ?? StateError('startup autoUpdate failed'), cancelled: false);
+}
+
+void _syncInactiveStartupSubscriptionsQuietly(
+  ProviderContainer container,
+  List<Subscription> subs,
+  String activeKey,
+) {
+  final targets = subs
+      .where((s) => s.key != activeKey && s.autoUpdate && !s.local && s.indexJsUrl != null && s.cloudUrl == null)
+      .toList();
+  if (targets.isEmpty) return;
+  unawaited(() async {
+    var anyCompleted = false;
+    await Future.wait(targets.map((s) async {
+      final res = await syncSubscriptionWithRetry(container, s);
+      if (!res.cancelled && res.error == null) anyCompleted = true;
+    }));
+    if (anyCompleted && !container.read(_catpawRuntimeStateProvider).disposed) {
+      // `_runtimeInputs` ignores `installedMd5` and `updatedAt`, so invalidating `subscriptionsProvider` refreshes
+      // timestamps on `/subscriptions` without rebuilding `catpawRuntimeProvider`.
+      container.invalidate(subscriptionsProvider);
+    }
+  }());
 }
 
 /// Supervises the active local CatPaw instance across idle/background resume and connection drops.
@@ -498,14 +498,15 @@ final catpawSupervisorProvider = Provider<CatpawSupervisor>((ref) {
 /// Installs the active subscription's script (if needed), starts it in the Node runtime and loads its sites.
 /// Cloud subscriptions skip the local runtime and talk to the given address directly.
 final FutureProvider<SpiderRuntime?> catpawRuntimeProvider = FutureProvider<SpiderRuntime?>((ref) async {
-  if (ref.read(iosStartupGateEnabledProvider)) {
-    await ref.watch(iosStartupSubscriptionGateProvider.future);
-  }
   // Rebuild only when what the runtime runs can change (which subscription is first, where each script comes from).
   // Renaming, 自动更新/上锁 and the 上次更新 stamp below must not restart the running script; pages that change the script
   // itself (refresh, a new zip) invalidate this provider explicitly.
   await ref.watch(subscriptionsProvider.selectAsync(_runtimeInputs));
   final runtimeState = ref.watch(_catpawRuntimeStateProvider);
+  final isFirstColdStart = !runtimeState.coldStartSyncExecuted && ref.read(startupAutoUpdateEnabledProvider);
+  if (isFirstColdStart) {
+    runtimeState.coldStartSyncExecuted = true;
+  }
   final subs = await ref.read(subscriptionsProvider.future);
   if (subs.isEmpty) {
     PosterImage.localCatpawPort = 0;
@@ -524,6 +525,15 @@ final FutureProvider<SpiderRuntime?> catpawRuntimeProvider = FutureProvider<Spid
   final key = await ref.watch(activeSubscriptionKeyProvider.future);
   final sub = subs.firstWhere((s) => s.key == key, orElse: () => subs.first);
 
+  if (isFirstColdStart) {
+    _syncInactiveStartupSubscriptionsQuietly(ref.container, subs, sub.key);
+  }
+  final shouldSyncActiveBeforeStart = !sub.local &&
+      sub.cloudUrl == null &&
+      sub.indexJsUrl != null &&
+      sub.autoUpdate &&
+      (isFirstColdStart || runtimeState.retryingFailedSubKeys.remove(sub.key));
+
   if (sub.cloudUrl != null) {
     PosterImage.localCatpawPort = 0;
     final prevKey = runtimeState.lastRunningSubKey;
@@ -537,13 +547,27 @@ final FutureProvider<SpiderRuntime?> catpawRuntimeProvider = FutureProvider<Spid
       }
     }
     final uri = Uri.parse(sub.cloudUrl!);
-    final api =
-        SpiderApi(uri.port, baseUrl: sub.cloudUrl, receiveTimeout: ref.read(appPreferencesProvider).catpawTimeout);
+    final api = ref.read(spiderApiFactoryProvider)(
+      uri.port,
+      baseUrl: sub.cloudUrl,
+      receiveTimeout: ref.read(appPreferencesProvider).catpawTimeout,
+    );
     return SpiderRuntime(subscription: sub, api: api, sites: await api.sites());
   }
 
   final catpaw = ref.watch(catpawClientProvider);
-  await catpaw.attach(); // completes after "Node ready"
+  ({bool updated, Object? error, bool cancelled})? startupSyncResult;
+  if (shouldSyncActiveBeforeStart) {
+    // Warm up the embedded Node runtime in parallel with the remote `.md5` / script sync so cold start pays max(attach, sync).
+    final attachFuture = catpaw.attach();
+    final syncFuture = syncSubscriptionWithRetry(ref.container, sub);
+    unawaited(attachFuture.then<void>((_) {}, onError: (Object _) {}));
+    startupSyncResult = await syncFuture;
+    await attachFuture;
+  } else {
+    await catpaw.attach(); // completes after "Node ready"
+  }
+
   final prevKey = runtimeState.lastRunningSubKey;
   if (prevKey != null && prevKey != sub.key) {
     try {
@@ -557,7 +581,18 @@ final FutureProvider<SpiderRuntime?> catpawRuntimeProvider = FutureProvider<Spid
   await catpaw.setDartPort(await cb.ensureRunning(), token: cb.token);
   final installer = ref.watch(subscriptionInstallerProvider);
   var installed = await installer.installedScript(sub); // reuse: no network needed on later launches
-  var freshlyInstalled = false;
+  var freshlyInstalled = startupSyncResult != null && !startupSyncResult.cancelled && startupSyncResult.error == null;
+  if (freshlyInstalled) {
+    runtimeState.coldStartFailedSubKeys.remove(sub.key);
+  }
+  if (startupSyncResult != null && startupSyncResult.error != null) {
+    runtimeState.coldStartFailedSubKeys.add(sub.key);
+    if (installed != null) {
+      _emitStartupAutoUpdateFallbackNotice(ref.container, sub.name);
+    } else {
+      throw startupSyncResult.error!;
+    }
+  }
   if (installed == null) {
     if (sub.local) throw StateError('the local script is missing; import the zip again on the edit page');
     installed =
@@ -566,8 +601,6 @@ final FutureProvider<SpiderRuntime?> catpawRuntimeProvider = FutureProvider<Spid
         .read(subscriptionRepositoryProvider)
         .upsert(sub.copyWith(installedMd5: installed.md5, updatedAt: DateTime.now().millisecondsSinceEpoch));
     freshlyInstalled = true;
-  } else if (sub.autoUpdate && !sub.local) {
-    _scheduleBackgroundAutoUpdateCheck(ref, sub);
   }
   final int port;
   try {
@@ -586,10 +619,15 @@ final FutureProvider<SpiderRuntime?> catpawRuntimeProvider = FutureProvider<Spid
     rethrow;
   }
   if (freshlyInstalled) {
-    ref.invalidate(subscriptionsProvider); // the subscriptions page shows the new 上次更新 / 内容指纹
+    // Defer until after this FutureProvider finishes returning AsyncData so `selectAsync(_runtimeInputs)` compares
+    // identical inputs instead of aborting an in-flight AsyncLoading build.
+    final container = ref.container;
+    scheduleMicrotask(() {
+      if (!runtimeState.disposed) container.invalidate(subscriptionsProvider);
+    });
   }
   PosterImage.localCatpawPort = port;
-  final api = SpiderApi(
+  final api = ref.read(spiderApiFactoryProvider)(
     port,
     receiveTimeout: ref.read(appPreferencesProvider).catpawTimeout,
     onConnectionErrorRecover: () => ref.read(catpawSupervisorProvider).recoverNow(),

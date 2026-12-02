@@ -286,7 +286,7 @@ class VodPlaybackSource extends PlaybackSource {
     if (e == null || e.lineIndex != lineIndex || e.episodeIndex != episodeIndex) return 0;
     if (e.durationSeconds > 0 && e.durationSeconds - e.positionSeconds < 5) return 0;
     if (outroSeconds > 0 &&
-        e.durationSeconds >= 180 &&
+        e.durationSeconds >= 30 &&
         outroSeconds <= e.durationSeconds / 3 &&
         e.durationSeconds - e.positionSeconds <= outroSeconds + 5) {
       return 0;

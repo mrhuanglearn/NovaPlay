@@ -243,6 +243,11 @@ final class IosMpvEngine {
   private static let obsTrackCount: UInt64 = 8
   private static let obsAid: UInt64 = 9
   private static let obsSid: UInt64 = 10
+  private static let seekReplyBase: UInt64 = 1000
+  private static let posixLocale = Locale(identifier: "en_US_POSIX")
+  private var seekGeneration: UInt64 = 0
+  private var workerSeekGen: UInt64 = 0
+  private var pendingWorkerInitialStartMs: Int64 = 0
   private var bgObserver: NSObjectProtocol?
 
   init(metalView: MpvMetalView, hwDecode: Bool, fitMode: String, speed: Float) {
@@ -473,6 +478,7 @@ final class IosMpvEngine {
     userPaused = inBackground
     pausedForCache = false
     isSeeking = false
+    seekGeneration = 0
     positionMs = max(0, startMs)
     durationMs = 0
     videoSize = .zero
@@ -546,6 +552,8 @@ final class IosMpvEngine {
     guard let inst = workerInst, currentLoadSerial() == serial else { return }
 
     workerFileLoaded = false
+    workerSeekGen = 0
+    pendingWorkerInitialStartMs = max(0, startMs)
     pendingWorkerSidecars = subtitles
     pendingWorkerExternalAudioUrl = nil
 
@@ -609,8 +617,8 @@ final class IosMpvEngine {
     }
     applyFitModeOnQueue(inst: inst, mode: fit)
 
-    let startOpt = String(format: "start=%.3f", Double(max(0, startMs)) / 1000.0)
-    var loadRc = uzv_ios_mpv_command_async5(inst, 0, "loadfile", url, "replace", "-1", startOpt)
+    let startOpt = String(format: "start=%.3f", locale: Self.posixLocale, Double(max(0, startMs)) / 1000.0)
+    var loadRc = uzv_ios_mpv_command5(inst, "loadfile", url, "replace", "-1", startOpt)
     if loadRc == -4 {
       loadRc = uzv_ios_mpv_command4(inst, "loadfile", url, "replace", startOpt)
     }
@@ -687,13 +695,51 @@ final class IosMpvEngine {
 
   func seekTo(_ ms: Int64) {
     let clamped = durationMs > 0 ? min(max(0, ms), durationMs) : max(0, ms)
+    let serial = currentLoadSerial()
+    if !fileLoaded {
+      if loadingFile {
+        positionMs = clamped
+        isSeeking = true
+        publishStateIfNeeded()
+        mpvQueue.async { [weak self] in
+          guard let self = self, self.currentLoadSerial() == serial else { return }
+          self.pendingWorkerInitialStartMs = clamped
+        }
+      } else {
+        isSeeking = false
+        let st = computeState()
+        lastPublishedState = st
+        delegate?.mpvEngineDidChangeState(st)
+      }
+      return
+    }
+    reachedEof = false
     positionMs = clamped
     isSeeking = true
-    let secStr = String(format: "%.3f", Double(clamped) / 1000.0)
+    seekGeneration &+= 1
+    let seekGen = seekGeneration
+    let secStr = String(format: "%.3f", locale: Self.posixLocale, Double(clamped) / 1000.0)
     publishStateIfNeeded()
     mpvQueue.async { [weak self] in
-      guard let self = self, let inst = self.workerInst else { return }
-      _ = uzv_ios_mpv_command_async3(inst, 0, "seek", secStr, "absolute")
+      guard let self = self, self.currentLoadSerial() == serial else { return }
+      self.pendingWorkerInitialStartMs = 0
+      guard let inst = self.workerInst, self.workerFileLoaded else {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.currentLoadSerial() == serial, self.seekGeneration == seekGen else { return }
+          self.isSeeking = false
+          self.publishStateIfNeeded()
+        }
+        return
+      }
+      self.workerSeekGen = seekGen
+      let rc = uzv_ios_mpv_command_async3(inst, Self.seekReplyBase &+ seekGen, "seek", secStr, "absolute")
+      if rc < 0 {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.currentLoadSerial() == serial, self.seekGeneration == seekGen else { return }
+          self.isSeeking = false
+          self.publishStateIfNeeded()
+        }
+      }
     }
   }
 
@@ -897,6 +943,17 @@ final class IosMpvEngine {
       }
 
       switch ev.event_id {
+      case 5: // COMMAND_REPLY
+        if ev.error_code < 0 && ev.reply_userdata >= Self.seekReplyBase {
+          let serial = currentLoadSerial()
+          let failedGen = ev.reply_userdata &- Self.seekReplyBase
+          DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.currentLoadSerial() == serial, self.seekGeneration == failedGen else { return }
+            self.isSeeking = false
+            self.publishStateIfNeeded()
+          }
+        }
+
       case 6: // START_FILE
         let serial = currentLoadSerial()
         mpvQueue.async { [weak self] in
@@ -919,6 +976,24 @@ final class IosMpvEngine {
           for sub in self.pendingWorkerSidecars {
             _ = uzv_ios_mpv_command_async5(qInst, 0, "sub-add", sub.url, "auto", sub.name, sub.language ?? "")
           }
+          let durSec = uzv_ios_mpv_get_property_double(qInst, "duration", -1)
+          let loadedDurMs: Int64 = (durSec.isFinite && durSec > 0) ? Int64((durSec * 1000.0).rounded()) : 0
+          let posSec = uzv_ios_mpv_get_property_double(qInst, "time-pos", -1)
+          let curPosMs: Int64 = (posSec.isFinite && posSec >= 0) ? Int64((posSec * 1000.0).rounded()) : 0
+          let initialStartMs = self.pendingWorkerInitialStartMs
+          self.pendingWorkerInitialStartMs = 0
+          var fallbackInitialSeekGen: UInt64?
+          if initialStartMs >= 1_500,
+             curPosMs < 1_500,
+             abs(curPosMs - initialStartMs) > 1_500,
+             (loadedDurMs <= 0 || loadedDurMs > initialStartMs + 15_000) {
+            self.workerSeekGen &+= 1
+            let initGen = self.workerSeekGen
+            let secStr = String(format: "%.3f", locale: Self.posixLocale, Double(initialStartMs) / 1000.0)
+            if uzv_ios_mpv_command_async3(qInst, Self.seekReplyBase &+ initGen, "seek", secStr, "absolute") >= 0 {
+              fallbackInitialSeekGen = initGen
+            }
+          }
           let cachePaused = uzv_ios_mpv_get_property_flag(qInst, "paused-for-cache", false)
           let mpvPaused = uzv_ios_mpv_get_property_flag(qInst, "pause", false)
           let meta = self.readVideoMetadataOnQueue(inst: qInst)
@@ -927,7 +1002,19 @@ final class IosMpvEngine {
             guard let self = self, self.currentLoadSerial() == serial else { return }
             self.fileLoaded = true
             self.loadingFile = false
-            self.isSeeking = false
+            if loadedDurMs > 0 {
+              self.durationMs = loadedDurMs
+            }
+            if let initGen = fallbackInitialSeekGen {
+              self.seekGeneration = initGen
+              self.positionMs = initialStartMs
+              self.isSeeking = true
+            } else {
+              self.isSeeking = false
+              if posSec.isFinite && posSec >= 0 {
+                self.positionMs = curPosMs
+              }
+            }
             self.pausedForCache = cachePaused
             self.cachedSubtitleParsedTracks = tracks.subs
             self.cachedAudioParsedTracks = tracks.audios
@@ -1015,12 +1102,22 @@ final class IosMpvEngine {
         let serial = currentLoadSerial()
         mpvQueue.async { [weak self] in
           guard let self = self, self.currentLoadSerial() == serial, let qInst = self.workerInst else { return }
+          let restartSeekGen = self.workerSeekGen
           let cachePaused = uzv_ios_mpv_get_property_flag(qInst, "paused-for-cache", false)
+          let posSec = uzv_ios_mpv_get_property_double(qInst, "time-pos", -1)
+          let durSec = uzv_ios_mpv_get_property_double(qInst, "duration", -1)
           DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.currentLoadSerial() == serial else { return }
+            guard let self = self, self.currentLoadSerial() == serial, self.seekGeneration == restartSeekGen else { return }
             self.isSeeking = false
             self.pausedForCache = cachePaused
+            if posSec.isFinite && posSec >= 0 {
+              self.positionMs = Int64((posSec * 1000.0).rounded())
+            }
+            if durSec.isFinite && durSec > 0 {
+              self.durationMs = Int64((durSec * 1000.0).rounded())
+            }
             self.publishStateIfNeeded()
+            self.delegate?.mpvEngineDidUpdateMetrics()
           }
         }
 
@@ -1032,10 +1129,7 @@ final class IosMpvEngine {
           let nextPos = Int64((ev.prop_double * 1000.0).rounded())
           DispatchQueue.main.async { [weak self] in
             guard let self = self, self.currentLoadSerial() == serial else { return }
-            if self.isSeeking && nextPos != self.positionMs {
-              self.isSeeking = false
-              self.publishStateIfNeeded()
-            }
+            guard !self.isSeeking else { return }
             self.positionMs = nextPos
             self.delegate?.mpvEngineDidUpdateMetrics()
           }
@@ -1155,6 +1249,7 @@ final class IosMpvEngine {
   private func sampleStats() {
     guard fileLoaded || loadingFile else { return }
     let needMeta = fileLoaded && (nominalFps == nil || videoSize == .zero)
+    let needDuration = fileLoaded && durationMs <= 0
     let loadedNow = fileLoaded
     let serial = currentLoadSerial()
 
@@ -1176,12 +1271,16 @@ final class IosMpvEngine {
       guard self.currentLoadSerial() == serial, let inst = self.workerInst else { return }
       let cacheSpeed = max(0, uzv_ios_mpv_get_property_double(inst, "cache-speed", 0))
       let vBitrate = loadedNow ? max(0, uzv_ios_mpv_get_property_double(inst, "video-bitrate", 0)) : 0
+      let durSec = needDuration ? uzv_ios_mpv_get_property_double(inst, "duration", -1) : -1
       let meta = needMeta ? self.readVideoMetadataOnQueue(inst: inst) : nil
       DispatchQueue.main.async { [weak self] in
         guard let self = self, self.currentLoadSerial() == serial, (self.fileLoaded || self.loadingFile) else { return }
         self.downloadBytesPerSec = cacheSpeed
         if loadedNow {
           self.videoBitrateBps = vBitrate
+          if durSec.isFinite && durSec > 0 && self.durationMs <= 0 {
+            self.durationMs = Int64((durSec * 1000.0).rounded())
+          }
           if let meta = meta {
             self.applyMetadataSnapshotOnMain(meta)
           }

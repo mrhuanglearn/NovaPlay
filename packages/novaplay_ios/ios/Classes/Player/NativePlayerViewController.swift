@@ -173,6 +173,7 @@ final class NativePlayerViewController: UIViewController, IosPlayerControllerUiD
 
   // Overlays outside `controlsLayer`
   private let loadingBox = UIView()
+  private let loadingSpinner = RingSpinnerView()
   private let loadingSpeedLabel = UILabel()
   private let cornerSpeedLabel = UILabel()
   private let topNoticeLabel = PlayerInsetLabel(insets: UIEdgeInsets(top: 7, left: 14, bottom: 7, right: 14))
@@ -438,6 +439,7 @@ final class NativePlayerViewController: UIViewController, IosPlayerControllerUiD
   private func startPeriodicUiTick() {
     let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
       guard let self = self, !self.controller.isClosed else { return }
+      self.controller.kernel.pollPlaybackMetrics()
       self.refreshInfoLayer()
       if self.controlsVisible || !self.lockLayer.isHidden {
         self.refreshControlsState()
@@ -850,7 +852,7 @@ final class NativePlayerViewController: UIViewController, IosPlayerControllerUiD
     // Center Loading Box (`RingSpinnerView` + download speed)
     loadingBox.translatesAutoresizingMaskIntoConstraints = false
     ui.applyRounded(loadingBox, fill: IosPlayerUi.argb(0x8000_0000), radius: 14, stroke: IosPlayerUi.argb(0x1BFF_FFFF), strokeWidth: 1)
-    let spinner = RingSpinnerView()
+    let spinner = loadingSpinner
     loadingSpeedLabel.translatesAutoresizingMaskIntoConstraints = false
     loadingSpeedLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
     loadingSpeedLabel.textColor = IosPlayerUi.argb(0xE6FF_FFFF)
@@ -1525,7 +1527,14 @@ final class NativePlayerViewController: UIViewController, IosPlayerControllerUiD
     let slider = ThinSliderView(fillColor: .white, trackColor: IosPlayerUi.argb(0x38FF_FFFF), thumbSize: 11, trackHeight: 3) { [weak self] f, done in
       guard let self = self else { return }
       let dur = self.controller.kernel.durationMs
-      let targetMs = Int64(Double(dur) * Double(f))
+      guard !self.controller.isLive, dur > 0 else {
+        if done {
+          self.hideSeekHint()
+          self.scheduleAutoHide()
+        }
+        return
+      }
+      let targetMs = min(dur, max(0, Int64(Double(dur) * Double(f))))
       self.positionLabel?.text = IosPlayerUiText.clock(targetMs)
       self.rightTimeLabel?.text = IosPlayerUiText.rightTime(
         positionMs: targetMs,
@@ -2540,11 +2549,14 @@ final class NativePlayerViewController: UIViewController, IosPlayerControllerUiD
       markHeadTailBtn?.isHidden = true
     }
 
-    if let slider = seekSlider, !slider.isDraggingSlider {
-      slider.fraction = dur > 0 ? CGFloat(Double(pos) / Double(dur)) : 0
-      slider.secondary = dur > 0 ? CGFloat(Double(k.bufferedMs) / Double(dur)) : 0
-      positionLabel?.text = IosPlayerUiText.clock(pos)
-      rightTimeLabel?.text = IosPlayerUiText.rightTime(positionMs: pos, durationMs: dur, showTotal: cfg.isShowAllDuration)
+    if let slider = seekSlider {
+      slider.isUserInteractionEnabled = !live && dur > 0
+      if !slider.isDraggingSlider {
+        slider.fraction = dur > 0 ? CGFloat(Double(pos) / Double(dur)) : 0
+        slider.secondary = dur > 0 ? CGFloat(Double(k.bufferedMs) / Double(dur)) : 0
+        positionLabel?.text = IosPlayerUiText.clock(pos)
+        rightTimeLabel?.text = IosPlayerUiText.rightTime(positionMs: pos, durationMs: dur, showTotal: cfg.isShowAllDuration)
+      }
     }
 
     let nowStr = Self.clockFormatter.string(from: Date())
@@ -2572,6 +2584,9 @@ final class NativePlayerViewController: UIViewController, IosPlayerControllerUiD
       && !controller.failed && !inPip)
     let wasLoading = !loadingBox.isHidden
     loadingBox.isHidden = !buffering
+    if buffering && !wasLoading {
+      loadingSpinner.ensureSpinning()
+    }
     loadingSpeedLabel.text = IosPlayerUiText.bufferingSpeed(k.downloadBytesPerSec)
 
     if wasLoading != buffering && builtForLandscape != nil {

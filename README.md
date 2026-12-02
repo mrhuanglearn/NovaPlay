@@ -1,17 +1,7 @@
-# uzv_reimpl
+# 星映 (NovaPlay) Flutter 主工程 (`uzv_reimpl`)
 
-A new Flutter project.
+本目录为 **星映 (NovaPlay)** 的 Flutter 主应用工程，承载 Android（`android/`，EXO / MPV / MDK 三内核）与 iOS 15.0+（`packages/novaplay_ios/` + `ios/`，AVPlayer / MPV / VLC 三内核）共享的业务层、界面层与 Pigeon 跨端契约。
 
-## Getting Started
-
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
-
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+- 整体架构、构建与测试说明：[../README.md](../README.md)
+- 逆向分析报告、协议还原与演进记录：[../ANALYSIS.md](../ANALYSIS.md)
+- iOS 15.0+ `.ipa` 构建与三合一签名指南：[ios/README_IOS_IPA.md](ios/README_IOS_IPA.md)
